@@ -166,9 +166,20 @@ end-to-end encrypted relay when no direct address answers.
 
 ## Install
 
-You need macOS 14 or later, [Droppy](https://getdroppy.app) 16.0.1 or later (or the free
-[Droppy Playground](https://getdroppy.app/download/playground)), Xcode with Swift 6.2, and
-OpenChamber Desktop set up with at least one server.
+You need macOS 14 or later, a [Droppy](https://getdroppy.app) with DroppyKit 1.23 or later,
+and OpenChamber Desktop set up with at least one server.
+
+1. Download `Openchamber.droplet.zip` from the
+   [latest release](https://github.com/JosueGalRe/openchamber-droplet/releases/latest)
+   and unzip it.
+2. In Droppy, open **Settings → Store → Local droplets** and drop `Openchamber.droplet`
+   there. Droppy didn't sign this droplet, so it asks before running it, once per launch.
+   **Don't ask again for local droplets** turns that off for every local droplet.
+
+Droppy checks this repository's releases for updates when the droplet's Settings page
+opens, or with **Check for updates** in its options menu.
+
+To build it yourself you also need Xcode with Swift 6.2:
 
 1. Get the DroppyKit CLI:
 
@@ -228,6 +239,21 @@ needs.
 
 `AGENTS.md` is the brief for coding agents, and `.mcp.json` connects the DroppyKit MCP
 server (build, validate, shots, install) for Claude Code and Cursor.
+
+## Releasing
+
+1. Bump `version` in `droplet.json` and add the entry to `CHANGELOG.md`.
+2. Build from a clean checkout, so nothing uncommitted ends up in the bundle, and publish a
+   release whose tag matches the version, with the changelog entry as its notes. Droppy
+   installs updates only from a zip named `Openchamber.droplet.zip` with its SHA-256 beside it:
+
+```bash
+droppykit build && cd .build
+ditto -c -k --keepParent Openchamber.droplet Openchamber.droplet.zip
+shasum -a 256 Openchamber.droplet.zip > Openchamber.droplet.zip.sha256
+awk '/^## \[/ { n++; next } n == 1' ../CHANGELOG.md > notes.md   # the newest entry
+gh release create v1.1.0 Openchamber.droplet.zip Openchamber.droplet.zip.sha256 --title 1.1.0 --notes-file notes.md
+```
 
 ## License
 

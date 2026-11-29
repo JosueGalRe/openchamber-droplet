@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.1.0] - 2026-11-29
+
+- Added cards for what you would miss: a session quiet for five minutes, a command running for ten or the same call failing again and again, each with Stop.
+- Added one-click replies and an undo to a finished turn's card, Let it run 15m on a request, a shortcut to answer a session by voice, a recap when you come back to the Mac, copied errors sent to their session, presentation mode and droppy:// links.
+- Showed more of what the agents do: their words as they write them, models by name, context left, a turn's diff on its Done card, pace on the usage rings, questions answered from their card and the agent's mascot beside the notch.
+- Counted a page or a secret card an agent waits on as waiting on you.
+- Kept running sessions right across a relaunch: a turn's clock, steps and words are read back from its history, and a feed that goes quiet reconnects.
+- Showed background subagents with the session they work for, and named OpenCode worktrees after their project.
+- Restyled the widget like Droppy's own and moved its header beside the camera on notched MacBooks and the camera island.
+- Kept the model in a running session's last row when the row is narrow: the server and the agent give way first.
+- Requires a Droppy with DroppyKit 1.23 or later.
+
 ## [1.0.0] - 2026-10-20
 
-- First release.
+- Showed the sessions running in OpenChamber in a shelf widget with a Sessions and a Usage page, and the live activity beside the notch.
+- Asked for permissions on the notch, to allow once or reject without leaving what you are doing, and told you when a turn ended or failed.
+- Watched every server OpenChamber Desktop is set up for, directly or through its relay, with Desktop's own tokens.
