@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://gitlab.com/droppyformac1/droppykit.git",
       "state" : {
-        "revision" : "c417d8a54cc45fb798b06b8a5b88dfa4761f5938",
-        "version" : "1.22.0"
+        "revision" : "eb9982df52930de53da5879326c7bc123105f64e",
+        "version" : "1.30.0"
       }
     }
   ],

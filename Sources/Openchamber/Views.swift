@@ -33,11 +33,11 @@ enum Formatting {
     /// Who is doing the work: `Opus 5.5 xhigh · Build · devbox`. The model's id
     /// stands in when the server's catalog has no name for it, and the
     /// provider's name until the session's model is known.
-    static func runner(of session: SessionInfo?, model name: String? = nil, server: String?) -> String {
+    static func runner(of session: SessionInfo?, model name: String? = nil, server: String?, showsAgent: Bool = true) -> String {
         let base = name ?? session?.modelID.map { ($0 as NSString).lastPathComponent }
             ?? ProviderStyle.displayName(session?.providerID ?? "")
         let model = [base, session?.variant.flatMap { $0 == "default" ? nil : $0 }].compactMap { $0 }.joined(separator: " ")
-        let agent = session?.agent.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        let agent = showsAgent ? session?.agent.map { $0.prefix(1).uppercased() + $0.dropFirst() } : nil
         return [model, agent, server].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -634,11 +634,16 @@ private struct SessionHero: View {
                     if compact {
                         ElapsedText(since: activity.busySince, size: 13)
                     } else {
-                        Text(Formatting.runner(of: session, model: droplet.modelName(forSession: sessionID), server: droplet.serverLabel(forSession: sessionID)))
-                            .font(.system(size: 12))
-                            .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
-                            .lineLimit(1)
-                            .truncationMode(.head)
+                        let model = droplet.modelName(forSession: sessionID), server = droplet.serverLabel(forSession: sessionID)
+                        // The server gives way first, then the agent; the model is cut only when it alone does not fit.
+                        ViewThatFits(in: .horizontal) {
+                            Text(Formatting.runner(of: session, model: model, server: server))
+                            Text(Formatting.runner(of: session, model: model, server: nil))
+                            Text(Formatting.runner(of: session, model: model, server: nil, showsAgent: false))
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                        .lineLimit(1)
                     }
                 }
             }

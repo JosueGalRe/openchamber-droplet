@@ -320,6 +320,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     var reasoning = session
     reasoning.variant = "xhigh"
     #expect(Formatting.runner(of: reasoning, model: "Sonnet 4.5", server: nil) == "Sonnet 4.5 xhigh · Build")
+    #expect(Formatting.runner(of: reasoning, model: "Sonnet 4.5", server: "devbox", showsAgent: false) == "Sonnet 4.5 xhigh · devbox")
     reasoning.variant = "default"
     #expect(Formatting.runner(of: reasoning, model: "Sonnet 4.5", server: nil) == "Sonnet 4.5 · Build")
     #expect(Formatting.runner(of: SessionInfo(id: "s2", title: "T", directory: "/r", parentID: nil, providerID: "claude-code"), server: nil) == "Claude")
