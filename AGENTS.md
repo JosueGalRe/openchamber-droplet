@@ -9,7 +9,7 @@ the notch, the shelf, the lock screen and the menu bar.
 
 - Droplet id: `openchamber`. It is also `OpenchamberDroplet.id` in Swift and `id` in `droplet.json`; the three must agree or the loader refuses the bundle.
 - Swift product: `Openchamber`, a dynamic library. The harness target is `OpenchamberHarness`.
-- SDK checkout: `/Users/josuegalre/projects/personal/droppykit` (DroppyKit 1.22.0). Docs online: https://getdroppy.app/docs/droppykit
+- SDK checkout: `/Users/josuegalre/projects/personal/droppykit` (DroppyKit 1.30.0). Docs online: https://getdroppy.app/docs/droppykit
 - Host: Droppy 15.3 or later, which runs an unsigned bundle once its user approves that build under Settings, Store, Local droplets and asks again each time it opens, or the free Droppy Playground (https://getdroppy.app/download/playground), which loads unsigned bundles without asking.
 
 ## The loop
@@ -22,7 +22,11 @@ validate and then draw nothing, so a green build is not the end.
    framework Droppy ships. Never a bare `swift build` for the bundle: it folds a second
    copy of DroppyKit into the droplet, and that bundle loads in the harness and dies
    inside Droppy at dyld with "Symbol not found".
-3. `droppykit validate` runs the exact checks the Store's intake runs.
+3. `droppykit validate` runs the exact checks the Store's intake runs, and ends with
+   `droppykit lint`: what review would send back, each finding with `file:line` and the
+   DroppyKit API to use instead. Fix every error and every warning with that API. Never
+   add a `// droppykit-lint: allow` waiver yourself: a waiver is a policy exception the
+   developer agrees with a maintainer (`Rules.md`, "Asking for an exception").
 4. `droppykit run -- --shots ./shots --report ./shots/report.json` renders every surface
    to a PNG without opening a window and writes a JSON verdict. Look at the pictures.
    Read `report.json`: `problems` must be empty and every surface you declared must be
@@ -36,7 +40,7 @@ With the DroppyKit MCP server connected, the same steps are the tools `droppykit
 `droppykit_validate`, `droppykit_shots` and `droppykit_install`, and `droppykit_shots`
 returns the images inline. This package carries the server in `.mcp.json` (Claude Code)
 and `.cursor/mcp.json` (Cursor). Codex: `codex mcp add droppykit -- /Users/josuegalre/projects/personal/droppykit/Scripts/droppykit mcp`.
-The other tools are `droppykit_manifest` (a static check, no build), `droppykit_docs`
+The other tools are `droppykit_lint` (the lint on its own, no build), `droppykit_manifest` (a static check, no build), `droppykit_docs`
 (the guides and a search over the SDK sources), `droppykit_doctor`, `droppykit_new`,
 `droppykit_open_harness` and `droppykit_submit`.
 
@@ -50,6 +54,16 @@ package pins; `droppykit update` moves both to the newest release. A build that 
 
 ## Rules
 
+- **Droppy's process is shared, so some things a droplet never does** (`Rules.md`, with the
+  reason for each): no `NSWindow` or `NSPanel` of its own and no window levels (an expanded
+  surface, a HUD or the settings page instead), no `NSStatusItem` (`MenuBarExtraProviding`),
+  no private API (`dlopen` of a private framework, `CGS…`/`SLS…`, `@_silgen_name`,
+  swizzling), no writes to `UserDefaults.standard` or `@AppStorage` without a store, which is
+  Droppy's own preferences (`host.preferences`, or `host.preferences.userDefaults`, also as
+  `.defaultAppStorage(host.preferences.userDefaults)` under a plain `@AppStorage`), no
+  `CGEvent` taps or posted events (a hotkey goes
+  through `host.shortcuts`), no `MPNowPlayingInfoCenter` (`DroppyNowPlayingPlayer`), no
+  administrator rights. `droppykit lint` refuses each of them.
 - **Surfaces and conformances agree.** `surfaces` in `droplet.json` lists what the droplet
   provides; the droplet conforms to the matching protocol for each of them and to nothing it
   does not list. Disagreement is the most common reason a droplet validates and then does
@@ -65,6 +79,12 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   more height declares more; it never pads its way out of a clip. A solo widget is never
   narrower than 352 on a notch or 370 on an island (the camera island's included), so lay out
   to `context.availableSize`.
+- **A row of like items hugs its items.** Rings, chips or tiles sit together at one gap,
+  centred in the card, never spread across it. Alone, declare the solo width the items on
+  screen need (up to a cap, never under the 352 floor) from `widgetDescriptors` and call
+  `host.shelf.invalidateLayout(for:)` when that width changes, so three items open a narrow
+  shelf. Past the cap, or in a narrow row, the same row scrolls sideways in a `ScrollView`
+  with a fade only on the edge that has more.
 - **No card, no border around the widget.** Droppy paints nothing behind a widget and almost
   every one of its own widgets lays its content directly on the shelf's black. Put no
   background, fill, outline or rounded box on the widget's root view. `notchSurfaceCardFill`
@@ -80,20 +100,30 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   first row on the rectangle's top edge, your last row on its bottom edge, and one
   `Spacer(minLength: 0)` between them for the extra height a taller neighbour gives the row,
   never centring the composition in it (`minAPI` 1.21.0). The shelf's chrome already
-  inset the rectangle (17.5pt from the shell's walls and floor), so never add your own padding
+  inset the rectangle (16pt from the shell's walls and floor, on the island and under a notch alike), so never add your own padding
   or corner inset on top: it doubles the gap.
   Leading text, trailing `.monospacedDigit()` numbers, rows that span the
   full width, a header row of a 12pt symbol and a 12pt semibold title with the widget's control
   at its trailing end, `DroppySpacing` steps between rows. Declare the height the content
   needs; never leave unused space or fill it with padding.
-- **The physical notch is cleared for you, except on a HUD strip.** The shelf, a takeover,
-  a HUD card and a live activity are inset past the camera housing by the host; never pad for
-  it. A HUD strip is handed the whole width across the housing: put its content at the two
-  outer edges and nothing in the middle (`host.environment.notchGeometry.closedWidth` is the
-  housing), the way the World Clock example's strip does. Never centre a strip.
+- **The physical notch is cleared for you, except on a free-form HUD strip.** The shelf, a
+  takeover, a HUD card and a live activity are inset past the camera housing by the host; never
+  pad for it. Build a strip from its two halves,
+  `DropletHUDRequest(id:accessibilityLabel:leading:trailing:)`, and a card from data,
+  `DropletHUDCard(title:message:systemImage:tint:progress:actions:)` (`minAPI` 1.23.0): Droppy
+  lays both out like its own HUDs on every shell. A free-form strip is handed the whole width
+  across the housing: put its content at the two outer edges and nothing in the middle
+  (`host.environment.notchGeometry.closedWidth` is the housing). Never centre a strip.
+- **Droppy queues every interruption; never fight the queue.** A HUD with another id waits its
+  turn, `.high` counts only right after a user action on your droplet, a HUD stays at most 30
+  seconds, and new HUDs are limited to a few a minute. A message the user should read is a
+  notification, `host.notifications.post(DropletNotification(...))` (`notch-banner`,
+  `minAPI` 1.23.0), never a HUD card. `host.shelf.open` and a takeover's `opensShelf` are
+  refused while the user works in the shelf; call them from a shortcut or a click. Never retry a
+  refusal in a loop. See the HUDs and notifications guide.
 - **The camera island is the third shape.** The MacBook Pro with an OLED display has a camera
   pill a few points below the edge instead of a notch (`notchGeometry.cutout` is
-  `.cameraIsland`, `closedWidth` × `closedHeight` the pill, 59 × 31 on the 16-inch,
+  `.cameraIsland`, `closedWidth` × `closedHeight` the pill, 58 × 31 on the 16-inch,
   `cutoutTopInset` its 8.5pt gap, `isHardwareNotch` true; `minAPI` 1.22.0 to read `cutout`,
   `cutoutTopInset`, `compactRowHeight` or `compactShell`). Droppy is always the island there (`context.surface` is `.dynamicIsland`), sitting on
   the pill: the host splits compact content into wings around it exactly as around a notch,
@@ -111,10 +141,47 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   belong in the shelf widget. A glyph, label or control you swap while a surface is up takes
   `DroppyTransition.compactContent` in a wing or strip and `DroppyTransition.element` in a
   card, never a transition or spring of your own (`minAPI` 1.8.0).
+- **A live activity is a request the host answers, never a claim** (`minAPI` 1.23.0). Publish
+  `LiveActivityState(priority: <band>, kind: <kind>, accessibilityTitle:, accessibilityValue:)`:
+  a `DropletLiveActivityPriority` band (`.ambient`, `.status`, `.progress`, `.countdown`,
+  `.attention`) for what the row IS, never a number to outbid another droplet; a
+  `DropletLiveActivityKind` only when it really is one of Droppy's own kinds (`.nowPlaying`,
+  `.timer`, `.calendarEvent`...), which then stands down while Droppy's own runs; a title that
+  names it and an `accessibilityValue` closure for what ticks, so the state only changes when
+  the presentation does. Build the wings with `makeCompactLeading(context:)` /
+  `makeCompactTrailing(context:)` for `context.slotSize`, drive anything that moves from
+  `DroppyCompactClock`, and never a `Timer`, `repeatForever` or root `.transition` in them (the
+  host strips them while it enters and leaves). Ask for a wider wing with `preferredWidth`, not
+  `isInteractive`. `joinsPersistentActivitySet` only asks: the user answers with the host's own
+  switch on your page, so never draw one. A `progress`, `countdown` or `attention` row that
+  reads the same for 30 minutes stands down until it changes: give it an `accessibilityValue`
+  that moves (time left, time elapsed).
+- **Let Droppy own the widget's box (`minAPI` 1.23.0).** Adopt
+  `ShelfWidgetCompositionProviding` and return content only from
+  `makeWidgetContent(_:layout:)`: Droppy pads it, fills and clips the card, sets its font and
+  wash controls, blocks a second entrance transition and takes no clicks mid-spring. Declare
+  `ShelfWidgetLayoutTraits(single:split:header:)` with a CONTENT height per composition
+  (`ShelfWidgetModeSize(width:contentHeight:)`, or `.fitting(range:)` to let Droppy measure it);
+  never budget an inset. Pass `header: .standard` only when the widget starts with
+  `ShelfWidgetHeader`. Build the content from `ShelfWidgetScaffold`, `ShelfWidgetHeader` (it
+  wraps beside the camera by itself), `ShelfWidgetRows` (whole rows, then "N more"),
+  `ShelfWidgetValueRow`, `ShelfWidgetControlRow`, `ShelfWidgetRing`, `ShelfWidgetReadout`,
+  `ShelfWidgetEmptyState`, `DroppyShelfTextField` and `DropletWidgetComposition { single } split: { split }`.
+  Branch on `layout.mode` and `layout.density`, never on a width; read every number from
+  `layout.metrics` (`DroppyWidgetMetrics`) and every font from `.droppyWidgetText(_:)`. A plain
+  `Button` is the wash already. Pause timers with `DroppyWidgetTimeline` or
+  `\.dropletWidgetIsVisible`. Words of your own: `String(dropletLocalized:)` / `DropletText`.
+  Settings of your own: `host.preferences.userDefaults`, with
+  `.defaultAppStorage(host.preferences.userDefaults)` at the root of every view you hand Droppy
+  so `@AppStorage` reads it too; never `UserDefaults.standard`. The bullets below are what those
+  blocks do, for a widget still on `makeWidgetView`, whose buttons Droppy never restyles.
 - **Wrap the header row around the camera, notch or camera island.** Opt every solo widget
   with a header row in:
-  `ShelfWidgetLayoutTraits(..., notchWrap: ShelfWidgetNotchWrapTraits(headerHeight:minimumBandWidth:))`
-  with the classic row's height. When `context.notchWrap` is set, draw the row with
+  `ShelfWidgetLayoutTraits(..., notchWrap: ShelfWidgetNotchWrapTraits(headerHeight:besideExtent:))`
+  with the classic row's height and how far its wider half reaches from the card's edge,
+  control labels included. Droppy wraps the row only when that fits beside the cutout
+  (`DropletCutoutWrap.fitsBesideCutout`, 5pt clear) and otherwise starts it 5pt under the
+  cutout, so never drop a control's label to make a row fit a band. When `context.notchWrap` is set, draw the row with
   `ShelfWidgetNotchWrapRow(wrap) { leading } trailing: { trailing }`, Droppy's own wrapped row
   (each half pinned to its band, the row `wrap.headerHeight` tall; `minAPI` 1.22.0), and start
   everything else under it.
@@ -125,19 +192,39 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   the surface.
 - **Every control in a widget is Droppy's flat wash.** `DroppyWashCircleButtonStyle` for a
   symbol, `DroppyWashPillButtonStyle` for a label, `.neutral` for everything but the one action
-  the widget is for, which takes `.accent(color)`. 34pt alone on the shelf, 28pt beside another
-  widget and in the row wrapped beside the camera, 24pt for a small choice or a control inside
-  a list row (`DroppyWashSize`; `context.washControlSize` is the header's and the last row's for
-  the mount in hand, never a number of your own). A two- or three-way switch is
+  the widget is for, which takes `.accent(color)`. A header row's control is 28pt wherever the
+  row is, wrapped or not, so a header's buttons are one size on every Mac
+  (`context.headerWashControlSize`, DroppyKit 1.29.0). In the body and the last row 34pt alone
+  on the shelf, 28pt beside another widget or wrapped beside the camera
+  (`context.washControlSize`), 24pt for a small choice or a control inside a list row
+  (`DroppyWashSize`), never a number of your own. A two- or three-way switch is
   `DroppyWashChoiceButtonStyle` (Pomodoro's Focus / Break pills, `DroppyWashChoiceButtonStyle.spacing`
-  apart), never a segmented `Picker` or two buttons trading styles; a `Menu`'s label is
-  `.droppyWashCircle(diameter:...)`. Pass `context.usesAdaptiveForegrounds`. One family per
+  apart), never a segmented `Picker` or two buttons trading styles; the widget's options sit
+  behind `DropletOptionsButton` (DroppyKit 1.30.0, the wash disc that opens Droppy's Liquid
+  menu). Pass `context.usesAdaptiveForegrounds`. One family per
   widget: never glass and wash together, never a bordered chip, a white button or a wash of
   your own (`minAPI` 1.21.0 for the disc and the pill, 1.22.0 for `DroppyWashSize`,
   `washControlSize`, the choice pills, the stretched pill and the menu disc). A widget with controls takes no clicks mid-spring:
   `.allowsHitTesting(!context.isShelfTransitioning)` at its root.
   Not buttons: tiles that are the widget's content keep their look, a live activity row keeps
   `DroppyLiveActivityControlStyle`, and a settings pane uses native macOS controls.
+- **Every menu, dropdown, dialog and popover is Droppy's (DroppyKit 1.30.0).** Droppy's options
+  morph out of their button into one menu, the Liquid menu, and a droplet uses the same one:
+  the "..." button is `DropletOptionsButton`, any other menu `DroppyKitLiquidMenuButton`, a
+  right-click menu on a row or card `.dropletContextMenu(_:items:)`, a dropdown
+  `settingsUnifiedPickerRow` with `settingsUnifiedSegmentLabel(icon:title:isSelected:)` in a
+  settings pane or `DropletLiquidMenuPicker` elsewhere, a yes-or-no question
+  `await DropletConfirmationDialog.confirm(...)`, a popover `.dropletPopover(isPresented:...)`,
+  a section switcher `DropletGlassTabBar` (a switch of words in a settings row: a `Picker` with
+  `droppyNativeSegmentedPickerStyle(size:)`). Never SwiftUI's `Menu`, `Picker` with the menu
+  style, `.contextMenu`, `.confirmationDialog`, `.popover`, a `.sheet` from a widget or a
+  segmented `Picker`, and never AppKit's `NSMenu`, `NSPopUpButton`, `NSAlert` or `NSPopover`:
+  `droppykit lint` names each one (`native-menu`, `native-dialog`, `native-popover`) and the
+  Store refuses them from a droplet that declares 1.30.0. Every `DropletLiquidMenuItem` carries
+  a symbol (`systemImage:`, or `icon:` for an app's icon or a flag), the chosen option is
+  `isSelected` (Droppy draws its checkmark at the trailing edge), a row that deletes is
+  `isDestructive` and asks first, a submenu is `children`. Leave `attachment` at `.automatic`:
+  on the shelf Droppy opens the menu away from the notch or the island.
 - **Your icon follows the user's icon style by itself.** Droppy draws the compiled icon in
   Default, Clear or Tinted, light or dark; design its `dark` and `tinted` fills in Icon
   Composer and change nothing in code. A view that must match reads the `\.droppyIconStyle`
@@ -187,19 +274,22 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   content is a list of sections, never a `VStack`, and it places no dividers.
 - **Never make the droplet's icon.** Jordy designs every Store droplet's icon himself, in
   Icon Composer and in Droppy's own style, so it adapts to light, dark, clear and tinted
-  icons and matches the rest of the Store. `Openchamber.icon` is a placeholder for the
-  harness and the Playground: never generate, draw, redesign or replace it, never add
-  another `.icon`, `.icns` or app-icon image, and never change `icon` in `droplet.json`.
+  icons and matches the rest of the Store. `.droppykit/Openchamber.icon` is a placeholder for
+  the harness and the Playground (`droppykit run` writes it again when it is missing): never
+  generate, draw, redesign or replace it, never add another `.icon`, `.icns` or app-icon
+  image, and never change `icon` in `droplet.json`.
   `droppykit submit` leaves it out, and the Store refuses an icon that is not Jordy's. If
   the developer has an idea for the icon, write it down for the merge request's Icon concept
   section (a sentence, a reference sketch, an SF Symbol to start from). Glyphs and images
   inside the droplet's own UI are fine to make.
 - **`droplet.json` is the truth for the build.** `Info.plist` is generated from it.
   `version` is numeric `major.minor.patch`; `summary` is at most 60 characters;
-  `minAppVersion` stays `15.3.0` unless the droplet needs something newer; `kit.minAPI` is
-  the oldest DroppyKit API the droplet actually calls. `droppykit build` fails when it is
-  older than that and names the calls and the version to set; set that version, never
-  lower it to get a droplet loaded.
+  `kit.minAPI` is the oldest DroppyKit API the droplet actually calls, and `Package.swift`
+  requires DroppyKit `from:` that same version (`droppykit update --raise` moves both).
+  `droppykit build` fails when `kit.minAPI` is older than what the droplet calls and names
+  the calls and the version to set; set that version, never lower it to get a droplet
+  loaded. `minAppVersion` is at least the first Droppy that ships `kit.minAPI`
+  (`droppykit lint` names it).
 - **Do not edit anything under `/Users/josuegalre/projects/personal/droppykit`.** That is the SDK checkout; fixes there go
   upstream. This package is where the work is.
 
@@ -208,7 +298,7 @@ package pins; `droppykit update` moves both to the newest release. A build that 
 Read these before guessing at an API. They are on disk, in the SDK checkout.
 
 - Guides, as Markdown: `/Users/josuegalre/projects/personal/droppykit/Sources/DroppyKit/Documentation.docc/`
-  `CreateYourFirstDroplet.md`, `DropletSetup.md`, `DesignGuidelines.md`, `ShelfWidgets.md`,
+  `CreateYourFirstDroplet.md`, `DropletSetup.md`, `DesignGuidelines.md`, `Rules.md`, `ShelfWidgets.md`,
   `LiveActivities.md`, `ExpandedSurfaces.md`, `SettingsPanes.md`, `Icons.md`, `Harness.md`,
   `HostSupport.md`, `Playground.md`, `Submitting.md`, and `BuildWithCodingAgents.md` for this
   workflow in full.
@@ -238,7 +328,8 @@ call in order, refused ones marked.
 
 ## Done means
 
-- `droppykit build` and `droppykit validate` both pass.
+- `droppykit build` and `droppykit validate` both pass, and `droppykit lint` reports no
+  warning you could fix.
 - The report's `problems` is empty and `activation.error` is null.
 - You have looked at the shot of every surface you touched.
 - The bundle loaded in Droppy Playground: `droppykit_install` says loaded, or the Store row
@@ -252,8 +343,10 @@ Package.swift                     product Openchamber (dynamic) and OpenchamberH
 droplet.json                      the manifest; Info.plist is generated from it
 Sources/Openchamber/              the droplet
 Sources/OpenchamberHarness/       the @main harness entry; never main.swift
-Openchamber.icon/                 placeholder icon for the harness; Jordy designs the real one, never edit it
+.droppykit/Openchamber.icon/      placeholder icon for the harness; Jordy designs the real one, never edit it
+.droppykit/                       the developer's own: never sent to the Store (tests and tools go here)
 Assets/Creator.png                square creator avatar, at least 256px, required
+LICENSE                           the licence source.license names (the scaffold writes MIT)
 .build/Openchamber.droplet        what droppykit build writes
 AGENTS.md, CLAUDE.md, .cursor/    this brief and the agent wiring
 .mcp.json, .cursor/mcp.json       the DroppyKit MCP server; absolute paths for this Mac
@@ -294,20 +387,26 @@ for) instead of inventing it. The icon is the one placeholder that stays (see
   bullets under `## [1.0.0] - date`. Never only "First release.".
 - `README.md`: the opening sentence and every section that says what goes in
   it, rewritten for the person deciding whether to install the droplet; leave
-  out a section that does not apply. No developer checklist in it.
+  out a section that does not apply. No developer checklist in it, and no
+  "Developing" or "With a coding agent" section.
+- `LICENSE`: the copyright line names the developer, not "Your name". Another
+  licence replaces the file and `source.license` together.
 - The folder holds only what the Store takes: `droplet.json`, `Package.swift`,
-  `Sources/`, `Assets/`, `CHANGELOG.md`, `README.md`. No `Tests/` folder or
-  `.testTarget`, no scripts, no extra Markdown. `Package.swift` keeps one
-  dynamic library, the `OpenchamberHarness` executable and DroppyKit as its
-  only dependency, with no plugins, macros, binary targets, other executables
-  or `unsafeFlags`. `droppykit submit` leaves the `.icon`, `.gitignore`,
-  `Package.resolved`, `.build/`, shots and these agent files behind on its own.
+  `Sources/`, `Assets/`, `CHANGELOG.md`, `README.md`, `LICENSE`. No `.testTarget`
+  and no test files under `Sources/`. `Package.swift` keeps one dynamic library,
+  the `OpenchamberHarness` executable and DroppyKit as its only dependency, with
+  no plugins, macros, binary targets, other executables or `unsafeFlags`.
+  `droppykit submit` leaves `.droppykit/`, `Tests/`, `Scripts/`, extra Markdown,
+  any `.icon`, `.gitignore`, `Package.resolved`, `.build/`, shots and these agent
+  files behind on its own.
+- `droppykit lint --submit` is what `droppykit submit` runs first: the
+  placeholders above are errors there.
 
 ## The icon
 
 Full text: `/Users/josuegalre/projects/personal/droppykit/Sources/DroppyKit/Documentation.docc/Icons.md`.
 
-- Jordy designs every Store droplet's icon. `Openchamber.icon` is a
+- Jordy designs every Store droplet's icon. `.droppykit/Openchamber.icon` is a
   placeholder for the harness and the Playground: leave it exactly as
   `droppykit new` wrote it, and never generate, draw or replace an icon.
 - `droppykit submit` leaves it out of the merge request. An idea for the icon
@@ -360,6 +459,15 @@ Full rules, with code for each: `/Users/josuegalre/projects/personal/droppykit/S
   1.0.27 and earlier) report it empty, so never treat empty as "not placed".
 - Never block the main actor: file, Accessibility and process I/O go on a
   dispatch queue of your own, never on Swift's cooperative threads either.
+- The droplet runs in Droppy's process, so AppKit answers an Accessibility
+  request for Droppy's own windows in place, on the calling thread, and
+  Droppy's main-actor code stops the app there. Skip every element whose pid
+  is your own, and never make an Accessibility hit test
+  (`AXUIElementCopyElementAtPosition`, above all on the system-wide element)
+  from a background queue: over the notch, the shelf or a HUD it lands in
+  Droppy before you get a pid. Hit-test `AXUIElementCreateApplication(pid)`
+  of the app you mean, or hit-test the system-wide element on the main actor
+  with a short `AXUIElementSetMessagingTimeout`.
 - Run a `Process` with a `terminationHandler`, output read while it runs, a
   timeout, and `kill(-pid, SIGTERM)` for the whole process group on timeout and
   in `deactivate()`. Never `waitUntilExit()` on the main actor.
