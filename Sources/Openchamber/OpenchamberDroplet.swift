@@ -381,6 +381,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     continue
                 }
                 defer { if case let .relay(tunnel) = route { Task { await tunnel.close() } } }
+                if server.isLocal, server.token.isEmpty, case let .direct(url) = route,
+                   let password = DesktopServers.uiPassword() {
+                    server.token = try await OpenChamberClient.issueToken(at: url, password: password)
+                }
                 let client = OpenChamberClient(server: server, route: route)
                 clients[server.id] = client
                 serverStates[server.id]?.route = route.description
@@ -423,12 +427,15 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 }
             } catch OpenChamberError.unauthorized {
                 // OpenChamber Desktop renews its tokens: take the current one.
+                // One the droplet issued itself (fresh has none) is issued
+                // again after the backoff, never in a tight loop.
                 if let fresh = DesktopServers.load().first(where: { $0.id == server.id }), fresh.token != server.token {
                     server = fresh
-                    continue
+                    if !fresh.token.isEmpty { continue }
+                } else {
+                    setConnection(.failed(OpenChamberError.unauthorized.localizedDescription), for: server.id)
+                    wait = 60
                 }
-                setConnection(.failed(OpenChamberError.unauthorized.localizedDescription), for: server.id)
-                wait = 60
             } catch let error as RelayError where error.isDuplicateClient {
                 // The relay gave this device's leg to another client. Taking it
                 // back at once would drop that one in turn, so stand aside.

@@ -35,6 +35,16 @@ private var relay: [String: Any] { [
     "hostEncPubJwk": ["kty": "EC", "crv": "P-256", "x": "05NPClQHxhhgK1OW8-nGzH7aAZwKDj67qfiHfpaDKj0", "y": "AMSZL2D9Zl81UQoLaPK4qhWQZ6iXexoerTcdnZdOlXc"],
 ] }
 
+@Test func desktopWithoutAStoredTokenStillYieldsThisMacWhenItHasAPassword() throws {
+    let withPassword = DesktopServers.parse(try JSONSerialization.data(withJSONObject: [
+        "desktopUiPassword": "secret", "desktopLocalPort": 53323,
+    ]))
+    #expect(withPassword.map(\.id) == [ChamberServer.localID])
+    #expect(withPassword[0].token.isEmpty)
+    #expect(withPassword[0].directURLs.map(\.absoluteString) == ["http://127.0.0.1:53323"])
+    #expect(DesktopServers.parse(try JSONSerialization.data(withJSONObject: ["desktopLocalPort": 53323])).isEmpty)
+}
+
 @Test func unreadableSettingsMeanNoServers() {
     #expect(DesktopServers.parse(Data("not json".utf8)).isEmpty)
     #expect(DesktopServers.load(from: URL(fileURLWithPath: "/nonexistent/settings.json")).isEmpty)

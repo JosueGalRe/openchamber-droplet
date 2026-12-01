@@ -37,7 +37,9 @@ struct ChamberServer: Equatable, Sendable, Identifiable {
     var directURLs: [URL]
     /// The relay transport, for when no direct address answers.
     let relay: RelayConfig?
-    let token: String
+    /// Empty for this Mac when Desktop keeps its window's token in memory:
+    /// the feed issues one with the UI password (`OpenChamberClient.issueToken`).
+    var token: String
     /// Headers OpenChamber Desktop sends to this host, for example an access proxy's.
     let headers: [String: String]
 
@@ -137,7 +139,10 @@ enum DesktopServers {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         var servers: [ChamberServer] = []
 
-        if let token = root["desktopLocalClientToken"] as? String, !token.isEmpty {
+        // Desktop 2.8 stopped storing its window's token (it lives in memory
+        // now), so a UI password alone still makes this Mac a server.
+        let token = root["desktopLocalClientToken"] as? String ?? ""
+        if !token.isEmpty || !(uiPassword(in: root) ?? "").isEmpty {
             let port = (root["desktopLocalPort"] as? NSNumber)?.intValue ?? 4097
             servers.append(ChamberServer(
                 id: ChamberServer.localID,
@@ -170,6 +175,17 @@ enum DesktopServers {
             ))
         }
         return servers
+    }
+
+    /// The password Desktop's own server asks browsers and phones for.
+    static func uiPassword(from file: URL = settingsFile) -> String? {
+        guard let data = try? Data(contentsOf: file),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return uiPassword(in: root)
+    }
+
+    private static func uiPassword(in root: [String: Any]) -> String? {
+        (root["desktopUiPassword"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -320,6 +336,30 @@ actor OpenChamberClient {
               (response as? HTTPURLResponse)?.statusCode == 200,
               let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         return body["status"] as? String == "ok"
+    }
+
+    /// Trades the UI password for a 7-day client token, the way the phone app
+    /// signs in. `dedupeKey` makes each new one replace the droplet's last in
+    /// OpenChamber's device list. Ephemeral, so the session cookie it also sets
+    /// stays out of Droppy's cookie jar.
+    static func issueToken(at baseURL: URL, password: String) async throws -> String {
+        var request = URLRequest(url: baseURL.appending(path: "auth/session"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "password": password, "trustDevice": true, "issueClientToken": true,
+            "clientLabel": "Droppy", "clientKind": "droppy", "dedupeKey": "droppy-openchamber-droplet",
+        ])
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { throw OpenChamberError.unauthorized }
+        guard status == 200 else { throw OpenChamberError.http(status) }
+        guard let token = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["clientToken"] as? String,
+              !token.isEmpty else { throw OpenChamberError.invalidResponse }
+        return token
     }
 
     // MARK: Activity
