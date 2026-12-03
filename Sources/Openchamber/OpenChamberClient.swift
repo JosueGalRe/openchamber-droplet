@@ -112,16 +112,35 @@ enum DesktopServers {
     /// server's port to the settings file only when it starts, so the file can
     /// name a port nobody serves: a development build shares the file, writes
     /// its own port and quits, and the running Desktop never writes again.
-    static func listeningPorts(of pid: Int32) -> [Int] {
+    ///
+    /// Runs on a queue of its own, off Swift's cooperative threads, and kills
+    /// lsof's process group after five seconds, so a stuck lsof never holds a
+    /// thread until Droppy relaunches.
+    static func listeningPorts(of pid: Int32) async -> [Int] {
+        await withCheckedContinuation { continuation in
+            lsofQueue.async { continuation.resume(returning: runLsof(pid)) }
+        }
+    }
+
+    private static let lsofQueue = DispatchQueue(label: "openchamber.lsof")
+
+    private static func runLsof(_ pid: Int32) -> [Int] {
         let lsof = Process()
         lsof.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
         lsof.arguments = ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"]
         let pipe = Pipe()
         lsof.standardOutput = pipe
         lsof.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        lsof.terminationHandler = { _ in exited.signal() }
         guard (try? lsof.run()) != nil else { return [] }
+        // Process makes the child its group's leader, so -pid reaches anything lsof forked too.
+        let group = lsof.processIdentifier
+        let deadline = DispatchWorkItem { kill(-group, SIGTERM) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: deadline)
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        lsof.waitUntilExit()
+        exited.wait()
+        deadline.cancel()
         return listeningPorts(lsofOutput: String(decoding: output, as: UTF8.self))
     }
 

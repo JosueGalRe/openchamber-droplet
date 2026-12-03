@@ -76,6 +76,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// Every server's activity merged, recomputed on each change.
     @Published private(set) var state = ActivityState()
     @Published private(set) var phase: ActivityPhase = .idle
+    /// When the notch started waiting on you, for the time its row reads.
+    private var waitingSince: Date?
     @Published private(set) var seat: DropletLiveActivitySeat = .none(.idle)
     @Published private(set) var tab: WidgetTab = .sessions
     @Published private(set) var today = TodayStats(day: TodayStats.key(for: Date()))
@@ -462,7 +464,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard server.isLocal else { return nil }
         let pids = NSRunningApplication.runningApplications(withBundleIdentifier: DesktopLinks.bundleID).map(\.processIdentifier)
         for pid in pids {
-            let ports = await Task.detached { DesktopServers.listeningPorts(of: pid) }.value
+            let ports = await DesktopServers.listeningPorts(of: pid)
             for port in ports {
                 guard let url = URL(string: "http://127.0.0.1:\(port)"), !server.directURLs.contains(url),
                       await OpenChamberClient.isReachable(url) else { continue }
@@ -1250,14 +1252,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
         let next = state.phase(at: now)
         if next != phase { phase = next }
+        if case .waiting = phase { waitingSince = waitingSince ?? now } else { waitingSince = nil }
 
         if phase == .idle {
             activitySubject.send(nil)
             lockScreenSubject.send(nil)
         } else {
             activitySubject.send(LiveActivityState(
-                priority: 150,
-                accessibilityTitle: "OpenChamber: \(Self.summary(of: phase, now: now))",
+                priority: Self.band(of: phase),
+                accessibilityTitle: "OpenChamber",
+                accessibilityValue: { [weak self] in self?.liveValue(now: Date()) ?? "" },
                 isInteractive: false,
                 joinsPersistentActivitySet: true,
                 compactPresentation: nil,
@@ -1571,6 +1575,25 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         case let .waiting(count): return count == 1 ? "Needs you" : "\(count) need you"
         case .failed: return "Failed"
         }
+    }
+
+    /// The band the notch row asks for: agents at work run and end; a session
+    /// waiting on you or one that failed is something to act on now.
+    static func band(of phase: ActivityPhase) -> DropletLiveActivityPriority {
+        switch phase {
+        case .waiting, .failed: return .attention
+        case .working, .retrying, .finishing, .idle: return .progress
+        }
+    }
+
+    /// What the notch row reads, asked for by Droppy when it needs it. It
+    /// carries a clock, the time worked or waited, because Droppy stands down
+    /// a progress or attention row that reads the same for 30 minutes.
+    private func liveValue(now: Date) -> String {
+        let phase = state.phase(at: now)
+        let summary = Self.summary(of: phase, now: now)
+        guard case .waiting = phase, let waitingSince else { return summary }
+        return "\(summary), \(Formatting.elapsed(now.timeIntervalSince(waitingSince)))"
     }
 
     static func badge(of phase: ActivityPhase) -> String {

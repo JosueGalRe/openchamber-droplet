@@ -166,7 +166,7 @@ end-to-end encrypted relay when no direct address answers.
 
 ## Install
 
-You need macOS 14 or later, a [Droppy](https://getdroppy.app) with DroppyKit 1.23 or later,
+You need macOS 14 or later, a [Droppy](https://getdroppy.app) with DroppyKit 1.30 or later,
 and OpenChamber Desktop set up with at least one server.
 
 1. Download `Openchamber.droplet.zip` from the

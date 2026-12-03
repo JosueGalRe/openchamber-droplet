@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- Opened sessions in OpenChamber Desktop even when a development build of OpenChamber had taken over its openchamber:// links.
+- Showed the session and usage cards on hover in Droppy's own popover.
+- Asked the notch for the progress band while agents work and the attention band while one waits on you or failed, with the time worked or waited, so the row is no longer outranked by any other droplet's status row and stays up while it waits.
+- Bounded the port lookup for this Mac's server to five seconds.
+- Requires a Droppy with DroppyKit 1.30 or later.
+
 ## [1.1.0] - 2026-11-29
 
 - Added cards for what you would miss: a session quiet for five minutes, a command running for ten or the same call failing again and again, each with Stop.

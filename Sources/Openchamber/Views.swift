@@ -1306,8 +1306,8 @@ struct PaceMark: View {
 /// beat after the pointer arrives, so sweeping across opens nothing, and
 /// closes a beat after it leaves both, so crossing the gap keeps it open.
 /// The shelf stays open while it shows, or leaving the shelf for the card
-/// would close the shelf under it. It is the notch's black, arrow and all:
-/// the system's glass let whatever was behind the shelf show through.
+/// would close the shelf under it. It is Droppy's popover, the glass its
+/// menus grow out of, drawn in Droppy's panel outside this view's environment.
 private struct HoverCard<Card: View>: ViewModifier {
     let droplet: OpenchamberDroplet
     @Binding var isPresented: Bool
@@ -1319,10 +1319,9 @@ private struct HoverCard<Card: View>: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onHover { overAnchor = $0; hoverChanged() }
-            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            .dropletPopover(isPresented: $isPresented) {
                 card()
                     .environment(\.colorScheme, .dark)
-                    .presentationBackground(Color.black)
                     .onHover { overCard = $0; hoverChanged() }
             }
             .onChange(of: isPresented) { _, shown in droplet.holdShelfOpen(shown) }
