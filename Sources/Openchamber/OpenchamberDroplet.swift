@@ -750,8 +750,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             // nothing. Raising the main window first fixes that, and a session of
             // another host still ends up in that host's window, which Desktop raises.
             // shortcut: drop the focus link once Desktop raises the window it opens a session in.
-            if let focus = DesktopLinks.focus { NSWorkspace.shared.open(focus) }
-            if let url = DesktopLinks.session(id, host: serverID) { NSWorkspace.shared.open(url) }
+            guard let url = DesktopLinks.session(id, host: serverID) else { return }
+            if let focus = DesktopLinks.focus { Self.openInDesktop(focus, then: url) } else { Self.openInDesktop(url) }
             return
         }
 
@@ -759,14 +759,27 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard let url = DesktopLinks.session(id, host: nil) else { return }
         guard let serverID, serverID != ChamberServer.localID, let hostURL = DesktopLinks.host(serverID) else {
             // shortcut: a local session does not switch Desktop back from a remote host, since the switch reloads the window even when it is already there; send openchamber://host/local first if that bites.
-            NSWorkspace.shared.open(url)
+            Self.openInDesktop(url)
             return
         }
-        NSWorkspace.shared.open(hostURL)
+        Self.openInDesktop(hostURL)
         // shortcut: a fixed wait for Desktop's host switch, since nothing tells us it finished.
         Task {
             try? await Task.sleep(for: .seconds(3))
-            NSWorkspace.shared.open(url)
+            Self.openInDesktop(url)
+        }
+    }
+
+    /// Hands the link to the installed Desktop by bundle ID. Desktop claims
+    /// `openchamber://` at runtime instead of in its Info.plist, so a dev
+    /// build's bare Electron.app that ran last owns the scheme, and a plain
+    /// `open` lands there. `next` goes once the first link is delivered, so
+    /// the two arrive in order.
+    private static func openInDesktop(_ url: URL, then next: URL? = nil) {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: DesktopLinks.bundleID) else { return }
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
+            guard let next else { return }
+            Task { @MainActor in openInDesktop(next) }
         }
     }
 
