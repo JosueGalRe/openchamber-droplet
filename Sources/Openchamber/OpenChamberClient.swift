@@ -93,6 +93,76 @@ enum DesktopLinks {
     }
 }
 
+/// What the droplet reads from OpenChamber's UI stream (`/api/openchamber/events`).
+enum UIEvent: Equatable, Sendable {
+    /// The stream's id, which a request for PR states names.
+    case ready(connectionID: String)
+    /// `status` is `running`, `queued`, `sent` or `error`.
+    case scheduledTaskRan(projectID: String, taskID: String, status: String, sessionID: String?)
+    case pulls([PullStatus])
+
+    init?(sseData: String) {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(sseData.utf8)) as? [String: Any],
+              let properties = object["properties"] as? [String: Any] else { return nil }
+        switch object["type"] as? String {
+        case "openchamber:event-stream-ready":
+            guard let id = properties["connectionId"] as? String else { return nil }
+            self = .ready(connectionID: id)
+        case "openchamber:scheduled-task-ran":
+            guard let project = properties["projectId"] as? String, let task = properties["taskId"] as? String,
+                  let status = properties["status"] as? String else { return nil }
+            self = .scheduledTaskRan(projectID: project, taskID: task, status: status, sessionID: properties["sessionId"] as? String)
+        case "openchamber:tracked-items.changed":
+            self = .pulls((properties["states"] as? [[String: Any]] ?? []).compactMap(PullStatus.init))
+        default:
+            return nil
+        }
+    }
+}
+
+/// A GitHub pull request a session is linked to.
+struct PullRef: Hashable, Sendable {
+    let owner: String
+    let repo: String
+    let number: Int
+
+    var key: String { "\(owner)/\(repo)#\(number)" }
+
+    init(owner: String, repo: String, number: Int) {
+        self.owner = owner
+        self.repo = repo
+        self.number = number
+    }
+
+    /// `https://github.com/<owner>/<repo>/pull/<number>`.
+    init?(url: String) {
+        guard let url = URL(string: url), url.host?.hasSuffix("github.com") == true else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard parts.count >= 4, parts[2] == "pull", let number = Int(parts[3]) else { return nil }
+        self.init(owner: parts[0], repo: parts[1], number: number)
+    }
+}
+
+/// A tracked pull's state as OpenChamber last read it from GitHub.
+struct PullStatus: Equatable, Sendable {
+    enum Checks: String, Sendable { case failure, pending, success, unknown }
+
+    let pull: PullRef
+    /// `open`, `closed` or `merged`.
+    let state: String
+    /// Nil once the pull is closed or merged.
+    let checks: Checks?
+
+    init?(_ record: [String: Any]) {
+        guard let item = record["item"] as? [String: Any], item["kind"] as? String == "pull",
+              let owner = item["owner"] as? String, let repo = item["repo"] as? String, let number = item["number"] as? Int,
+              let summary = record["state"] as? [String: Any], let state = summary["state"] as? String else { return nil }
+        pull = PullRef(owner: owner, repo: repo, number: number)
+        self.state = state
+        checks = ((summary["checks"] as? [String: Any])?["state"] as? String).flatMap(Checks.init)
+    }
+}
+
 /// OpenChamber Desktop's own list of servers and tokens.
 ///
 /// shortcut: reads Desktop's private settings file, which is fine for one
@@ -484,6 +554,20 @@ actor OpenChamberClient {
         _ = try await json("POST", "api/session/\(sessionID.urlPathEncoded)/prompt", directory: directory, body: body)
     }
 
+    /// The workflow runs started from these projects (`GET /api/openchamber/workflows`
+    /// lists by directory, at most 100 of them).
+    func workflows(directories: [String]) async throws -> [WorkflowRun] {
+        guard !directories.isEmpty else { return [] }
+        let query = directories.prefix(100).map { URLQueryItem(name: "directory", value: $0) }
+        let body = try await json("GET", "api/openchamber/workflows", query: query) as? [String: Any]
+        return (body?["runs"] as? [[String: Any]] ?? []).compactMap(ActivityWire.workflowRun)
+    }
+
+    /// `approve`, `decline` or `stop` a workflow run; the body is ignored.
+    func workflow(_ runID: String, _ action: String) async throws {
+        _ = try await json("POST", "api/openchamber/workflows/\(runID.urlPathEncoded)/\(action)")
+    }
+
     /// A new session in `directory`, on the server's default agent and model.
     func createSession(directory: String) async throws -> SessionInfo? {
         let body = try await json("POST", "api/session", directory: directory, body: ["location": ["directory": directory]]) as? [String: Any]
@@ -633,6 +717,69 @@ actor OpenChamberClient {
             }
         }
         return Self.frames(from: texts)
+    }
+
+    /// OpenChamber's own UI stream, `GET /api/openchamber/events` (SSE): the
+    /// only place it sends scheduled-task runs and tracked PR states. Nil on a
+    /// relay route, whose tunnel carries requests and WebSockets but no
+    /// streamed response.
+    func uiEvents() async throws -> AsyncThrowingStream<UIEvent, Error>? {
+        guard case let .direct(baseURL) = route else { return nil }
+        var request = URLRequest(url: baseURL.appending(path: "api/openchamber/events"))
+        for (name, value) in server.headers { request.setValue(value, forHTTPHeaderField: name) }
+        request.setValue("Bearer \(server.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // The REST session gives up after 10 idle seconds; the stream's heartbeat is every 25.
+        let streamSession = URLSession(configuration: .ephemeral)
+        let (bytes, response) = try await streamSession.bytes(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            streamSession.invalidateAndCancel()
+            throw OpenChamberError.invalidResponse
+        }
+        return AsyncThrowingStream { continuation in
+            let reader = Task {
+                do {
+                    // OpenChamber writes each event as one `data:` line of JSON.
+                    for try await line in bytes.lines where line.hasPrefix("data:") {
+                        if let event = UIEvent(sseData: String(line.dropFirst(5))) { continuation.yield(event) }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                reader.cancel()
+                streamSession.invalidateAndCancel()
+            }
+        }
+    }
+
+    /// Asks for the states of these pulls on the UI stream `connectionID`
+    /// belongs to; the set replaces the last one. Answers with what is known now.
+    func trackPulls(_ pulls: [PullRef], connectionID: String) async throws -> [PullStatus] {
+        let items: [[String: Any]] = pulls.map { ["provider": "github", "kind": "pull", "owner": $0.owner, "repo": $0.repo, "number": $0.number] }
+        let body = try await json("POST", "api/tracked-items/interest", body: ["connectionId": connectionID, "items": items, "visible": true]) as? [String: Any]
+        return (body?["states"] as? [[String: Any]] ?? []).compactMap(PullStatus.init)
+    }
+
+    /// The pull requests linked to a session (`session.link`), from its metadata.
+    func linkedPulls(sessionID: String, directory: String) async throws -> [PullRef] {
+        let body = try await json("GET", "api/openchamber/sessions/\(sessionID.urlPathEncoded)/metadata",
+                                  query: [URLQueryItem(name: "directory", value: directory)]) as? [String: Any]
+        let openchamber = (body?["metadata"] as? [String: Any])?["openchamber"] as? [String: Any]
+        let links = openchamber?["linked_issues"] as? [[String: Any]] ?? []
+        return links.filter { $0["kind"] as? String == "pull" }.compactMap { ($0["url"] as? String).flatMap(PullRef.init(url:)) }
+    }
+
+    /// A project's scheduled tasks by id, with their names.
+    func scheduledTaskNames(projectID: String) async throws -> [String: String] {
+        let body = try await json("GET", "api/projects/\(projectID.urlPathEncoded)/scheduled-tasks") as? [String: Any]
+        var names: [String: String] = [:]
+        for task in body?["tasks"] as? [[String: Any]] ?? [] {
+            if let id = task["id"] as? String, let name = task["name"] as? String { names[id] = name }
+        }
+        return names
     }
 
     /// OpenChamber puts a heartbeat on the socket every 15 seconds. A socket

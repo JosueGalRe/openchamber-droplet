@@ -48,6 +48,22 @@ enum Formatting {
     }
 
     /// `5-hour limit`, `Weekly · all models`, `Weekly · Fable`.
+    /// What a run waiting for approval would do: `3 phases: Read, Fix, Check`.
+    static func workflowPlan(_ run: WorkflowRun) -> String {
+        guard !run.phases.isEmpty else { return "Waits for your approval" }
+        return "\(run.phases.count == 1 ? "1 phase" : "\(run.phases.count) phases"): \(run.phases.joined(separator: ", "))"
+    }
+
+    /// How far a run's agents got: `Phase 2 of 3 · 5 of 12 agents`.
+    static func workflowTally(_ run: WorkflowRun) -> String {
+        var parts: [String] = []
+        if let phase = run.phase, !run.phases.isEmpty { parts.append("Phase \(phase) of \(run.phases.count)") }
+        if run.agents > 0 {
+            parts.append("\(run.agentsDone) of \(run.agents) agents" + (run.agentsFailed > 0 ? ", \(run.agentsFailed) failed" : ""))
+        }
+        return parts.isEmpty ? "Starting" : parts.joined(separator: " · ")
+    }
+
     static func windowLabel(_ window: QuotaWindow, in provider: ProviderQuota) -> String {
         let base: String
         switch window.name.lowercased() {
@@ -347,6 +363,9 @@ struct OpenchamberWidget: View {
                         .help("Commands and messages are hidden. Click to show them.")
                         .accessibilityLabel("Show commands and messages")
                 }
+                if droplet.tab == .sessions, droplet.connection != .noServers {
+                    NewSessionButton(droplet: droplet, context: context)
+                }
                 PageSwitch(droplet: droplet, context: context)
             }
                 .padding(.bottom, DroppySpacing.smd)
@@ -445,6 +464,32 @@ private struct WidgetHeader<Trailing: View>: View {
     }
 }
 
+/// Droppy's menu of recent projects; picking one listens for the first
+/// message of a new session there.
+private struct NewSessionButton: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let context: ShelfWidgetContext
+
+    var body: some View {
+        DroppyKitLiquidMenuButton(title: "New session by voice", items: {
+            let projects = droplet.recentProjects
+            guard !projects.isEmpty else {
+                return [DropletLiquidMenuItem(title: "No projects yet", systemImage: "folder", isEnabled: false)]
+            }
+            return projects.map { project in
+                DropletLiquidMenuItem(title: project.name, systemImage: "folder") {
+                    droplet.startVoiceSession(directory: project.directory, serverID: project.serverID)
+                }
+            }
+        }) {
+            DroppyKitLiquidMenuCircleTrigger(systemImage: "plus", diameter: DroppyWashSize.row,
+                                              usesAdaptiveForegrounds: context.usesAdaptiveForegrounds)
+        }
+        .help("New session by voice")
+        .accessibilityLabel("New session by voice")
+    }
+}
+
 /// Droppy's choice pills as two discs, Pomodoro's Focus / Break: the page
 /// that is showing is green, as in Agents.
 private struct PageSwitch: View {
@@ -492,6 +537,8 @@ private struct SessionsPage: View {
             }
         } else if let form = state.forms.first ?? state.pages.first {
             FormView(droplet: droplet, form: form, context: context)
+        } else if let run = state.workflowsAwaitingApproval.first {
+            WorkflowApproval(droplet: droplet, run: run, context: context)
         } else if busy.count == 1 {
             SessionHero(droplet: droplet, sessionID: busy[0], context: context)
         } else if busy.count > 1 {
@@ -508,8 +555,13 @@ private struct SessionsPage: View {
                 } else {
                     // Two lines a session fit three; past that a line each, so
                     // every one shows up to five and the last counts the rest.
-                    let oneLine = busy.count > 3
-                    let rows = Array(busy.suffix(oneLine ? 5 : 3).reversed())
+                    // A running workflow takes the first line for all its agents.
+                    let runs = state.workflows.values.filter { $0.state == .running }.sorted { $0.name < $1.name }
+                    let oneLine = busy.count + min(runs.count, 1) > 3
+                    let rows = Array(busy.suffix((oneLine ? 5 : 3) - min(runs.count, 1)).reversed())
+                    if let run = runs.first {
+                        WorkflowLine(droplet: droplet, run: run, more: runs.count - 1)
+                    }
                     ForEach(rows, id: \.self) { id in
                         SessionLine(droplet: droplet, sessionID: id, oneLine: oneLine, compact: context.isNarrow,
                                     more: id == rows.last ? busy.count - rows.count : 0) { expanded = id }
@@ -558,6 +610,7 @@ private struct SessionHero: View {
                     .font(.system(size: compact ? 14 : 15, weight: .semibold))
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(1)
+                SessionMarks(droplet: droplet, sessionID: sessionID)
                 Spacer(minLength: DroppySpacing.md)
                 if let run = droplet.autoRuns[sessionID] {
                     AutoRunBadge(droplet: droplet, run: run)
@@ -726,6 +779,7 @@ private struct SessionLine: View {
                         .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                         .fixedSize()
                 }
+                SessionMarks(droplet: droplet, sessionID: sessionID)
                 if let run = droplet.autoRuns[sessionID] {
                     AutoRunBadge(droplet: droplet, run: run)
                 }
@@ -960,6 +1014,109 @@ private struct FormView: View {
                 openChamber: { droplet.openSession(form.sessionID) }
             ), wash: context)
         }
+    }
+}
+
+/// What a session's row says about where it came from and what it is linked
+/// to: the scheduled task that started it, and its PRs.
+private struct SessionMarks: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let sessionID: String
+
+    var body: some View {
+        if let task = droplet.scheduledSessions[sessionID] {
+            Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                .help("Started by \(task)")
+                .accessibilityLabel("Started by \(task)")
+        }
+        ForEach(droplet.sessionPulls[sessionID] ?? [], id: \.self) { pull in
+            PullBadge(pull: pull, status: droplet.pullStates[pull.key])
+        }
+    }
+}
+
+/// A linked PR beside a session's title: its number, and a mark for where
+/// its checks stand, or that it merged or closed.
+private struct PullBadge: View {
+    let pull: PullRef
+    let status: PullStatus?
+
+    var body: some View {
+        let quiet = AdaptiveColors.notchSurfaceTertiaryText
+        let (symbol, color, words): (String, Color, String) = switch (status?.state, status?.checks) {
+        case ("merged", _): ("arrow.triangle.merge", .purple, "merged")
+        case ("closed", _): ("xmark.circle", quiet, "closed")
+        case (_, .failure): ("xmark.circle.fill", .red, "checks failed")
+        case (_, .pending): ("clock.fill", .yellow, "checks running")
+        case (_, .success): ("checkmark.circle.fill", .green, "checks passed")
+        default: ("arrow.triangle.pull", quiet, "open")
+        }
+        HStack(spacing: 3) {
+            Image(systemName: symbol).foregroundStyle(color)
+            Text(verbatim: "#\(pull.number)").foregroundStyle(quiet)
+        }
+        .font(.system(size: 12, weight: .medium))
+        .monospacedDigit()
+        .fixedSize()
+        .help("\(pull.owner)/\(pull.repo) #\(pull.number): \(words)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Pull request \(pull.number), \(words)")
+    }
+}
+
+/// A workflow run waiting for your approval: its name, its plan, and the two answers.
+private struct WorkflowApproval: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let run: WorkflowRun
+    let context: ShelfWidgetContext
+
+    var body: some View {
+        let session = run.parentSessionID.flatMap { droplet.state.sessions[$0] }
+        VStack(alignment: .leading, spacing: DroppySpacing.xs) {
+            Text(verbatim: run.name)
+                .font(.system(size: context.isNarrow ? 14 : 15, weight: .semibold))
+                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                .lineLimit(1)
+            Text(verbatim: [Formatting.workflowPlan(run), session?.project].compactMap { $0 }.joined(separator: " · "))
+                .font(.system(size: 12))
+                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                .lineLimit(2)
+            Spacer(minLength: DroppySpacing.sm)
+            NoticeActions(actions: [
+                NoticeAction(title: "Approve", role: .accent) { droplet.decide(run, approve: true) },
+                NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
+            ], wash: context)
+        }
+    }
+}
+
+/// A running workflow on one line: its name, the phase and the agents done.
+private struct WorkflowLine: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let run: WorkflowRun
+    var more = 0
+
+    var body: some View {
+        HStack(spacing: DroppySpacing.sm) {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+            Text(verbatim: run.name)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+            Spacer(minLength: DroppySpacing.sm)
+            Text(verbatim: Formatting.workflowTally(run) + (more > 0 ? " · +\(more)" : ""))
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+        }
+        .lineLimit(1)
+        .contentShape(Rectangle())
+        .onTapGesture { if let id = run.parentSessionID { droplet.openSession(id) } }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1306,8 +1463,10 @@ struct PaceMark: View {
 /// beat after the pointer arrives, so sweeping across opens nothing, and
 /// closes a beat after it leaves both, so crossing the gap keeps it open.
 /// The shelf stays open while it shows, or leaving the shelf for the card
-/// would close the shelf under it. It is Droppy's popover, the glass its
-/// menus grow out of, drawn in Droppy's panel outside this view's environment.
+/// would close the shelf under it. It is the notch's black, arrow and all:
+/// the system's glass let whatever was behind the shelf show through.
+/// Droppy's `.dropletPopover` cannot do this: it covers the row it grows
+/// from, the row loses the pointer, and the card closes and reopens in a loop.
 private struct HoverCard<Card: View>: ViewModifier {
     let droplet: OpenchamberDroplet
     @Binding var isPresented: Bool
@@ -1319,9 +1478,11 @@ private struct HoverCard<Card: View>: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onHover { overAnchor = $0; hoverChanged() }
-            .dropletPopover(isPresented: $isPresented) {
+            // droppykit-lint: native-popover is right here; see the type's comment.
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
                 card()
                     .environment(\.colorScheme, .dark)
+                    .presentationBackground(Color.black)
                     .onHover { overCard = $0; hoverChanged() }
             }
             .onChange(of: isPresented) { _, shown in droplet.holdShelfOpen(shown) }
@@ -1963,12 +2124,17 @@ struct VoiceCard: View {
     var body: some View {
         let id = droplet.voiceSessionID
         let session = id.flatMap { droplet.state.sessions[$0] }
-        let heard: String = if case let .listening(_, text) = droplet.voice { text } else { "" }
+        let (heard, title, prompt): (String, String, String) = switch droplet.voice {
+        case let .listening(_, text): (text, "To \(session?.title ?? "a session")", "Say what the session should do…")
+        case let .starting(directory, _, text):
+            (text, "New session in \((directory as NSString).lastPathComponent)", "Say what the new session should do…")
+        case .idle: ("", "", "")
+        }
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             HStack(spacing: DroppySpacing.smd) {
                 AgentMark(provider: session?.providerID ?? "", size: 28)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: "To \(session?.title ?? "a session")")
+                    Text(verbatim: title)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     (Text("Listening").fontWeight(.semibold).foregroundStyle(.red)
@@ -1978,7 +2144,7 @@ struct VoiceCard: View {
                 .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            Text(verbatim: heard.isEmpty ? "Say what the session should do…" : Formatting.tail(heard, limit: 140))
+            Text(verbatim: heard.isEmpty ? prompt : Formatting.tail(heard, limit: 140))
                 .font(.system(size: 13))
                 .foregroundStyle(heard.isEmpty ? AdaptiveColors.notchSurfaceTertiaryText : AdaptiveColors.notchSurfacePrimaryText)
                 .lineLimit(2)
@@ -2089,25 +2255,6 @@ struct NoticeActions: View {
             Spacer(minLength: 0)
         }
         .lineLimit(1)
-    }
-}
-
-struct UsageStrip: View {
-    let provider: String
-    let percent: Double
-    let label: String
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ProviderIcon(provider: provider, name: label, size: DroppyLiveActivityMetrics.iconSize + 2)
-            Spacer(minLength: 0)
-            Text(verbatim: "\(Int(percent))%")
-                .font(.system(size: DroppyLiveActivityMetrics.labelFontSize, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(Formatting.usageColor(percent))
-                .accessibilityLabel(label)
-        }
-        .frame(maxWidth: .infinity)
     }
 }
 

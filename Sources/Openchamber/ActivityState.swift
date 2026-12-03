@@ -282,6 +282,48 @@ enum ActivityEvent: Equatable, Sendable {
     /// session whose execution events were missed while disconnected.
     case statusChanged(sessionID: String, busy: Bool, at: Date)
     case sessionDeleted(String)
+    /// OpenChamber's `openchamber:routing.permission-held` and
+    /// `routing.safety-skipped`: why auto-approval left a request to you.
+    case permissionHeld(sessionID: String, requestID: String, reason: String)
+    /// OpenChamber's `openchamber:limit-failover`: a session moved to another
+    /// account or model when one ran out.
+    case limitFailover(LimitFailover)
+    /// OpenChamber's `openchamber:workflow-run`: a workflow run as it stands.
+    case workflowChanged(WorkflowRun)
+    /// `GET /api/openchamber/workflows` on connect: the runs still going.
+    case workflowsListed([WorkflowRun])
+}
+
+struct LimitFailover: Equatable, Sendable {
+    enum Change: Equatable, Sendable {
+        case account(from: String?, to: String)
+        case model(from: String, toProvider: String, to: String)
+    }
+
+    let sessionID: String
+    let providerID: String
+    let change: Change
+}
+
+struct WorkflowRun: Equatable, Sendable {
+    enum State: String, Sendable {
+        case awaitingApproval = "awaiting-approval", running, completed, failed, stopped, declined
+    }
+
+    let id: String
+    var parentSessionID: String?
+    var name: String
+    var state: State
+    var phases: [String]
+    /// 1-based, nil before the first phase starts.
+    var phase: Int?
+    var agents = 0
+    var agentsDone = 0
+    var agentsFailed = 0
+    var error: String?
+    var resultPreview: String?
+
+    var isActive: Bool { state == .awaitingApproval || state == .running }
 }
 
 extension ActivityEvent {
@@ -293,12 +335,14 @@ extension ActivityEvent {
              let .textEnded(id, _), let .textStarted(id), let .textStreamed(id, _), let .stepEnded(id, _),
              let .compaction(id, _), let .promptQueued(id, _, _), let .promptDelivered(id, _, _), let .permissionSettled(id, _),
              let .reasoningStarted(id), let .reasoningStreamed(id, _), let .reasoningEnded(id, _),
-             let .formSettled(id, _), let .pageSettled(id, _), let .statusChanged(id, _, _), let .sessionDeleted(id), let .heard(id):
+             let .formSettled(id, _), let .pageSettled(id, _), let .statusChanged(id, _, _), let .sessionDeleted(id), let .heard(id),
+             let .permissionHeld(id, _, _):
             return id
         case let .permissionAsked(permission): return permission.sessionID
         case let .formCreated(form), let .pageWaiting(form): return form.sessionID
         case let .sessionChanged(change): return change.sessionID
-        case .seeded, .sessionsListed, .branchChanged: return nil
+        case let .limitFailover(failover): return failover.sessionID
+        case .seeded, .sessionsListed, .branchChanged, .workflowChanged, .workflowsListed: return nil
         }
     }
 }
@@ -338,6 +382,10 @@ struct ActivityState: Equatable, Sendable {
     var branches: [String: String] = [:]
     /// Each project's name, by id, from `GET /api/project`.
     var projectNames: [String: String] = [:]
+    /// Why OpenChamber's auto-approval held a pending request, by request id.
+    var heldReasons: [String: String] = [:]
+    /// Workflow runs waiting for approval or running, by run id.
+    var workflows: [String: WorkflowRun] = [:]
 
     static let recentCallLimit = 12
     /// OpenChamber's own busy-to-idle cooldown (`SESSION_COOLDOWN_DURATION_MS`).
@@ -345,12 +393,13 @@ struct ActivityState: Equatable, Sendable {
     /// How long a failure keeps the notch before it stands down on its own.
     static let failureTTL: TimeInterval = 10 * 60
 
-    var pendingCount: Int { permissions.count + forms.count + pages.count }
+    var pendingCount: Int { permissions.count + forms.count + pages.count + workflowsAwaitingApproval.count }
 
     /// Sessions waiting on you, permissions first, each once.
     var waitingSessionIDs: [String] {
         var seen = Set<String>()
-        return (permissions.map(\.sessionID) + forms.map(\.sessionID) + pages.map(\.sessionID)).filter { seen.insert($0).inserted }
+        return (permissions.map(\.sessionID) + forms.map(\.sessionID) + pages.map(\.sessionID)
+            + workflowsAwaitingApproval.compactMap(\.parentSessionID)).filter { seen.insert($0).inserted }
     }
 
     /// Every server's state as one, for the notch. Each server keeps its own
@@ -364,8 +413,15 @@ struct ActivityState: Equatable, Sendable {
             result.forms += state.forms
             result.pages += state.pages
             result.branches.merge(state.branches) { current, _ in current }
+            result.heldReasons.merge(state.heldReasons) { current, _ in current }
+            result.workflows.merge(state.workflows) { current, _ in current }
         }
         return result
+    }
+
+    /// Runs waiting for you to approve them, oldest name first.
+    var workflowsAwaitingApproval: [WorkflowRun] {
+        workflows.values.filter { $0.state == .awaitingApproval }.sorted { $0.name < $1.name }
     }
 
     /// Sessions that are busy now, longest-running first. A subagent is left
@@ -432,6 +488,21 @@ struct ActivityState: Equatable, Sendable {
             self.permissions = permissions
             self.forms = forms
             self.pages = pages
+            let pending = Set(permissions.map(\.id))
+            heldReasons = heldReasons.filter { pending.contains($0.key) }
+
+        case let .permissionHeld(_, requestID, reason):
+            heldReasons[requestID] = reason
+
+        case .limitFailover:
+            break
+
+        case let .workflowChanged(run):
+            // Only runs still going stay; the droplet reads the end from the event.
+            workflows[run.id] = run.isActive ? run : nil
+
+        case let .workflowsListed(runs):
+            workflows = Dictionary(runs.filter(\.isActive).map { ($0.id, $0) }) { _, latest in latest }
 
         case let .sessionsListed(list):
             for var info in list {
@@ -561,6 +632,7 @@ struct ActivityState: Equatable, Sendable {
 
         case let .permissionSettled(sessionID, requestID):
             permissions.removeAll { $0.id == requestID && $0.sessionID == sessionID }
+            heldReasons[requestID] = nil
 
         case let .formCreated(form):
             guard !forms.contains(where: { $0.id == form.id }) else { return }
@@ -676,6 +748,30 @@ enum ActivityWire {
             guard let properties = payload["properties"] as? [String: Any],
                   let sessionID = properties["sessionID"] as? String, let pageID = properties["pageID"] as? String else { return nil }
             return .pageSettled(sessionID: sessionID, pageID: pageID)
+        }
+        if type == "openchamber:routing.permission-held" || type == "openchamber:routing.safety-skipped" {
+            guard let properties = payload["properties"] as? [String: Any],
+                  let sessionID = properties["sessionId"] as? String, let requestID = properties["permissionId"] as? String else { return nil }
+            let reason = type.hasSuffix("safety-skipped") ? "Auto-approval could not check it" : heldReason(properties["kind"] as? String)
+            return .permissionHeld(sessionID: sessionID, requestID: requestID, reason: reason)
+        }
+        if type == "openchamber:limit-failover" {
+            guard let properties = payload["properties"] as? [String: Any],
+                  let sessionID = properties["sessionId"] as? String, let providerID = properties["providerId"] as? String else { return nil }
+            let change: LimitFailover.Change
+            if properties["kind"] as? String == "model" {
+                guard let from = properties["modelId"] as? String, let toProvider = properties["toProviderId"] as? String,
+                      let to = properties["toModelId"] as? String else { return nil }
+                change = .model(from: from, toProvider: toProvider, to: to)
+            } else {
+                guard let to = properties["toAccount"] as? String else { return nil }
+                change = .account(from: properties["fromAccount"] as? String, to: to)
+            }
+            return .limitFailover(LimitFailover(sessionID: sessionID, providerID: providerID, change: change))
+        }
+        if type == "openchamber:workflow-run" {
+            guard let run = (payload["properties"] as? [String: Any])?["run"] as? [String: Any] else { return nil }
+            return workflowRun(from: run).map(ActivityEvent.workflowChanged)
         }
 
         guard let data = payload["data"] as? [String: Any] else { return nil }
@@ -800,6 +896,42 @@ enum ActivityWire {
 
     /// A page or secret card waiting for the user, as a form only OpenChamber
     /// can answer. A secret's title is what it asks for.
+    /// What OpenChamber's safety check found in a request it held
+    /// (`SAFETY_KINDS` in its routing defaults), in words.
+    static func heldReason(_ kind: String?) -> String {
+        switch kind {
+        case "read_only": "Held for review: reads only"
+        case "writes_project": "Held: writes to the project"
+        case "git_history": "Held: rewrites git history"
+        case "deletes_data": "Held: deletes data"
+        case "system_change": "Held: changes the system"
+        case "external_side_effect": "Held: acts outside this Mac"
+        case "data_exfiltration": "Held: could send data out"
+        default: "Held for review"
+        }
+    }
+
+    /// One run from `openchamber:workflow-run` or `GET /api/openchamber/workflows`.
+    static func workflowRun(from run: [String: Any]) -> WorkflowRun? {
+        guard let id = run["id"] as? String, let name = run["name"] as? String,
+              let state = (run["state"] as? String).flatMap(WorkflowRun.State.init) else { return nil }
+        let phases = run["phases"] as? [String] ?? []
+        let agents = (run["agents"] as? [[String: Any]] ?? []).compactMap { $0["state"] as? String }
+        return WorkflowRun(
+            id: id,
+            parentSessionID: run["parentSessionId"] as? String,
+            name: name,
+            state: state,
+            phases: phases,
+            phase: (run["currentPhase"] as? String).flatMap { phases.firstIndex(of: $0) }.map { $0 + 1 },
+            agents: agents.count,
+            agentsDone: agents.filter { $0 == "completed" }.count,
+            agentsFailed: agents.filter { $0 == "failed" }.count,
+            error: run["error"] as? String,
+            resultPreview: run["resultPreview"] as? String
+        )
+    }
+
     static func page(id: Any?, sessionID: Any?, title: Any?, directory: String?) -> PendingForm? {
         guard let id = id as? String, let sessionID = sessionID as? String else { return nil }
         let title = (title as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "A page waits for your answer"

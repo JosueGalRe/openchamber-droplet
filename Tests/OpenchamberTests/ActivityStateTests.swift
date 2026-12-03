@@ -525,3 +525,43 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     guard case let .formCreated(header) = bare else { Issue.record("no form"); return }
     #expect(header.title == "Pick one")
 }
+
+@Test func aWorkflowWaitsOnYouUntilItRunsAndLeavesWhenItEnds() {
+    func run(_ state: String, agents: [String] = []) -> [String: Any] {
+        ["type": "openchamber:workflow-run", "properties": ["run": [
+            "id": "r1", "name": "Audit routes", "state": state, "parentSessionId": "s1",
+            "phases": ["Read", "Check"], "currentPhase": "Check", "agents": agents.map { ["state": $0] },
+        ] as [String: Any]]]
+    }
+    let waiting = state(after: [run("awaiting-approval")])
+    #expect(waiting.pendingCount == 1)
+    #expect(waiting.waitingSessionIDs == ["s1"])
+
+    let running = state(after: [run("awaiting-approval"), run("running", agents: ["completed", "failed", "running"])])
+    #expect(running.pendingCount == 0)
+    let live = running.workflows["r1"]
+    #expect(live?.phase == 2)
+    #expect(live?.agents == 3 && live?.agentsDone == 1 && live?.agentsFailed == 1)
+
+    #expect(state(after: [run("running"), run("completed")]).workflows.isEmpty)
+}
+
+@Test func aHeldRequestKeepsItsReasonUntilItIsAnswered() {
+    let held: [String: Any] = ["type": "openchamber:routing.permission-held",
+                               "properties": ["permissionId": "p1", "sessionId": "s1", "score": 0.9, "kind": "deletes_data"]]
+    #expect(state(after: [held]).heldReasons["p1"] == "Held: deletes data")
+    var settled = state(after: [held])
+    settled.apply(.permissionSettled(sessionID: "s1", requestID: "p1"))
+    #expect(settled.heldReasons.isEmpty)
+}
+
+@Test func aFailoverNamesWhatItMovedTo() {
+    let model = ActivityWire.event(from: ["type": "openchamber:limit-failover", "properties": [
+        "kind": "model", "sessionId": "s1", "providerId": "anthropic", "modelId": "opus", "toProviderId": "openai", "toModelId": "gpt",
+    ]], now: t0)
+    #expect(model == .limitFailover(LimitFailover(sessionID: "s1", providerID: "anthropic", change: .model(from: "opus", toProvider: "openai", to: "gpt"))))
+    let account = ActivityWire.event(from: ["type": "openchamber:limit-failover", "properties": [
+        "kind": "account", "sessionId": "s1", "providerId": "anthropic", "fromAccount": NSNull(), "toAccount": "Work",
+    ]], now: t0)
+    #expect(account == .limitFailover(LimitFailover(sessionID: "s1", providerID: "anthropic", change: .account(from: nil, to: "Work"))))
+}

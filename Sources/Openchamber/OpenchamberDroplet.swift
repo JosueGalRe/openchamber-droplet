@@ -44,6 +44,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         var route: String?
         /// The catalog's models, keyed `provider/model`.
         var models: [String: CatalogModel] = [:]
+        /// The id of the UI stream open to this server, which PR states are asked for on.
+        var uiConnectionID: String?
     }
 
     /// What the agents did today, for the widget when nothing is running.
@@ -94,6 +96,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var voice: VoiceState = .idle
     /// Commands, messages and errors stay off the notch while this is on.
     @Published private(set) var presenting = false
+    /// The pull requests each session is linked to.
+    @Published private(set) var sessionPulls: [String: [PullRef]] = [:]
+    /// Each tracked pull's state, by `PullRef.key`.
+    @Published private(set) var pullStates: [String: PullStatus] = [:]
+    /// The scheduled task that started a session, by session id.
+    @Published private(set) var scheduledSessions: [String: String] = [:]
+    private var scheduledTaskNames: [String: [String: String]] = [:]
 
     enum StuckReason: Equatable {
         /// Not one event for this long.
@@ -116,6 +125,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     enum VoiceState: Equatable {
         case idle
         case listening(sessionID: String, text: String)
+        /// For a new session in a project, started from the widget's menu.
+        case starting(directory: String, serverID: String, text: String)
     }
 
     /// One turn that ended while you were away.
@@ -134,6 +145,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var ticker: AnyCancellable?
     private var sessionLookups: Set<String> = []
     private var announcedPermissions: Set<String> = []
+    /// The held reason each permission card was drawn with.
+    private var announcedHeld: [String: String] = [:]
+    private var announcedWorkflows: Set<String> = []
     private var announcedForms: Set<String> = []
     /// Turns that ended while the last Done card was up, so it can say "2 done".
     private var recentTurnEnds: [Date] = []
@@ -159,6 +173,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var awayWatcher: AwayWatcher?
     private var clipboardWatcher: ClipboardWatcher?
     private var awayLog: [AwayEntry] = []
+    private var notificationEvents: AnyCancellable?
+    /// What a click on a posted notification, or on its Open button, does, by notification id.
+    private var notificationOpens: [String: () -> Void] = [:]
     private let activitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
     private let lockScreenSubject = CurrentValueSubject<LockScreenStatusEntry?, Never>(nil)
 
@@ -193,6 +210,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             self.setPresenting(!self.presenting)
         }
         presenting = host.preferences.value(forKey: "presenting", default: false)
+        notificationEvents = host.notifications.events.sink { [weak self] event in self?.notificationEvent(event) }
         if !host.environment.isHarness {
             resumeAutoRuns()
             let away = AwayWatcher { [weak self] since in self?.cameBack(awaySince: since) }
@@ -224,10 +242,15 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         for id in announcedPermissions { host?.hud.dismiss(id: hudID(id)) }
         for id in announcedForms { host?.hud.dismiss(id: formHUDID(id)) }
         for id in announcedStuck { host?.hud.dismiss(id: stuckHUDID(id)) }
+        for id in announcedWorkflows { host?.hud.dismiss(id: workflowHUDID(id)) }
         for id in [Self.doneHUDID, Self.failedHUDID, Self.voiceHUDID, Self.awayHUDID, Self.clipboardHUDID, Self.undoHUDID] {
             host?.hud.dismiss(id: id)
         }
         if focusPresentation != nil { host?.notchSurface.dismissExpandedSurface(Self.focusSurfaceID) }
+        notificationEvents?.cancel()
+        notificationEvents = nil
+        notificationOpens = [:]
+        host?.notifications.withdrawAll()
         activitySubject.send(nil)
         lockScreenSubject.send(nil)
         host = nil
@@ -399,6 +422,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     lookUpTurn(forSession: id)
                 }
                 let id = server.id
+                // A run waiting for approval says nothing until it changes.
+                let directories = Array(Set(sessions.map(\.directory).filter { !$0.isEmpty }))
+                Task { [weak self] in
+                    if let runs = try? await client.workflows(directories: directories) { self?.apply(.workflowsListed(runs), from: id) }
+                }
                 // OpenCode reads its catalog through a project; the most recent
                 // session's is one it has open. Without it, sessions show model ids.
                 if let directory = sessions.first?.directory, !directory.isEmpty {
@@ -413,6 +441,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 }
                 let stream = try await client.events(after: lastEventID)
                 setConnection(.live, for: server.id)
+                let uiFeed = Task { [weak self] in await self?.runUIFeed(client, serverID: id) }
+                defer {
+                    uiFeed.cancel()
+                    serverStates[id]?.uiConnectionID = nil
+                }
                 backoff = 2
                 wait = 2
                 refreshUsage(on: server.id, ifOlderThan: 60)
@@ -547,6 +580,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             }
             ended = { [weak self] in self?.announceEnd(of: id, outcome: outcome, error: error, turn: turn) }
         }
+        if case let .limitFailover(failover) = event {
+            ended = { [weak self] in self?.announceFailover(failover, on: serverID) }
+        }
+        // Only a run seen going ends here: one that started and ended unseen is old news.
+        if case let .workflowChanged(run) = event, !run.isActive, server.activity.workflows[run.id] != nil {
+            ended = { [weak self] in self?.announceWorkflowEnd(run) }
+        }
         switch event {
         case let .permissionSettled(sessionID, requestID) where server.activity.permissions.contains { $0.id == requestID && $0.sessionID == sessionID }:
             countToday { $0.answered += 1 }
@@ -564,6 +604,85 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
         publish()
         ended?()
+        // A turn is when an agent links a PR.
+        if case let .executionEnded(id, _, _, _) = event, serverStates[serverID]?.uiConnectionID != nil {
+            Task { await refreshLinkedPulls(on: serverID, sessions: [id]) }
+        }
+    }
+
+    // MARK: OpenChamber's UI stream
+
+    /// Scheduled-task runs and PR states, which only OpenChamber's UI stream
+    /// carries, for as long as the main feed is up: it ends with it.
+    private func runUIFeed(_ client: OpenChamberClient, serverID: String) async {
+        do {
+            guard let events = try await client.uiEvents() else { return }
+            for try await event in events {
+                switch event {
+                case let .ready(connectionID):
+                    serverStates[serverID]?.uiConnectionID = connectionID
+                    await refreshLinkedPulls(on: serverID)
+                case let .scheduledTaskRan(projectID, taskID, status, sessionID):
+                    await scheduledTaskRan(projectID: projectID, taskID: taskID, status: status, sessionID: sessionID, on: serverID)
+                case let .pulls(states):
+                    applyPullStates(states)
+                }
+            }
+        } catch is CancellationError {
+        } catch {
+            host?.log.info("\(serverID): OpenChamber's UI stream ended: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reads the PRs linked to this server's top-level sessions, or to the
+    /// ones named, and asks the UI stream for the states of all of them.
+    private func refreshLinkedPulls(on serverID: String, sessions ids: [String]? = nil) async {
+        guard let client = clients[serverID], let activity = serverStates[serverID]?.activity else { return }
+        let candidates = ids ?? activity.sessions.values.filter { $0.parentID == nil && !$0.isChat }.map(\.id)
+        // shortcut: one metadata read per session, 30 at most on connect; ask OpenChamber for a batch route if that is slow on a big server.
+        for id in candidates.prefix(30) {
+            guard let directory = activity.sessions[id]?.directory, !directory.isEmpty,
+                  let pulls = try? await client.linkedPulls(sessionID: id, directory: directory) else { continue }
+            if sessionPulls[id] != (pulls.isEmpty ? nil : pulls) { sessionPulls[id] = pulls.isEmpty ? nil : pulls }
+        }
+        guard let connectionID = serverStates[serverID]?.uiConnectionID else { return }
+        let mine = serverStates[serverID]?.activity.sessions ?? [:]
+        let pulls = Array(Set(sessionPulls.filter { mine[$0.key] != nil }.values.joined()))
+        guard !pulls.isEmpty, let states = try? await client.trackPulls(pulls, connectionID: connectionID) else { return }
+        applyPullStates(states)
+    }
+
+    /// Takes in PR states, and says so when a known PR merges or its checks fail.
+    private func applyPullStates(_ states: [PullStatus]) {
+        for status in states {
+            let old = pullStates[status.pull.key]
+            guard old != status else { continue }
+            pullStates[status.pull.key] = status
+            // A state first heard is where things stand, not news.
+            guard let old, let sessionID = sessionPulls.first(where: { $0.value.contains(status.pull) })?.key else { continue }
+            let title = state.sessions[sessionID]?.title
+            let open: () -> Void = { [weak self] in self?.openSession(sessionID) }
+            if status.state == "merged", old.state != "merged" {
+                notify(id: "openchamber.pull.\(status.pull.key)", title: "#\(status.pull.number) merged", body: title,
+                       symbol: "arrow.triangle.merge", open: open)
+            } else if status.checks == .failure, old.checks != .failure {
+                notify(id: "openchamber.pull.\(status.pull.key)", title: "#\(status.pull.number) checks failed", body: title,
+                       symbol: "xmark.octagon.fill", open: open)
+            }
+        }
+    }
+
+    /// Marks the session a scheduled task started, and says so when a run fails.
+    private func scheduledTaskRan(projectID: String, taskID: String, status: String, sessionID: String?, on serverID: String) async {
+        if scheduledTaskNames[projectID]?[taskID] == nil, let client = clients[serverID],
+           let names = try? await client.scheduledTaskNames(projectID: projectID) {
+            scheduledTaskNames[projectID] = names
+        }
+        let name = scheduledTaskNames[projectID]?[taskID] ?? "A scheduled task"
+        if let sessionID, scheduledSessions[sessionID] != name { scheduledSessions[sessionID] = name }
+        guard status == "error" else { return }
+        notify(id: "openchamber.scheduled.\(taskID)", title: "\(name) failed", body: "Its scheduled run did not go through",
+               symbol: "calendar.badge.exclamationmark", open: sessionID.map { id in { [weak self] in self?.openSession(id) } })
     }
 
     private func lookUpUnknownSessions(on serverID: String) {
@@ -1071,32 +1190,47 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// The shortcut: the first press starts listening for the session a reply
     /// goes to, the second sends what was said.
     func toggleVoice() {
-        if case .listening = voice { sendVoice(); return }
+        if voice != .idle { sendVoice(); return }
+        guard let target = replyTarget else {
+            host?.feedback.play(.failure)
+            return
+        }
+        listen(.listening(sessionID: target, text: ""), for: state.sessions[target]?.title ?? "a session")
+    }
+
+    /// Listens for the first message of a new session in a project; the
+    /// shortcut or Send starts it.
+    func startVoiceSession(directory: String, serverID: String) {
+        if voice != .idle { cancelVoice() }
+        listen(.starting(directory: directory, serverID: serverID, text: ""), for: "a new session in \((directory as NSString).lastPathComponent)")
+    }
+
+    private func listen(_ target: VoiceState, for name: String) {
         guard let host else { return }
         guard voiceIsReady else {
             _ = host.workspace.openSettings()
             return
         }
-        guard let target = replyTarget else {
-            host.feedback.play(.failure)
-            return
-        }
         let capture = VoiceCapture(onText: { [weak self] text in
-            guard let self, case let .listening(id, _) = voice else { return }
-            voice = .listening(sessionID: id, text: text)
+            guard let self else { return }
+            switch voice {
+            case let .listening(id, _): voice = .listening(sessionID: id, text: text)
+            case let .starting(directory, serverID, _): voice = .starting(directory: directory, serverID: serverID, text: text)
+            case .idle: break
+            }
         }, onEnd: {})
         do {
             try capture.start()
         } catch {
-            host.log.error("voice reply could not start: \(error.localizedDescription)")
+            host.log.error("voice could not start: \(error.localizedDescription)")
             host.feedback.play(.failure)
             return
         }
         voiceCapture = capture
-        voice = .listening(sessionID: target, text: "")
+        voice = target
         _ = host.hud.present(DropletHUDRequest(
             id: Self.voiceHUDID, duration: nil, priority: .high,
-            accessibilityLabel: "Listening for \(state.sessions[target]?.title ?? "a session")", isExpanded: true, expandedContentHeight: 104
+            accessibilityLabel: "Listening for \(name)", isExpanded: true, expandedContentHeight: 104
         ) { [weak self] in
             if let self { VoiceStrip(droplet: self) }
         } expanded: { [weak self] in
@@ -1105,10 +1239,35 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     func sendVoice() {
-        guard case let .listening(id, text) = voice else { return }
+        let current = voice
         cancelVoice()
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !words.isEmpty { send(words, to: id) }
+        switch current {
+        case let .listening(id, text):
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !words.isEmpty { send(words, to: id) }
+        case let .starting(directory, serverID, text):
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !words.isEmpty { startSession(in: directory, on: serverID, prompt: words) }
+        case .idle:
+            break
+        }
+    }
+
+    /// Projects to start a session in, the most recently active first: each
+    /// top-level session's folder once per server, chats left out.
+    var recentProjects: [(directory: String, serverID: String, name: String)] {
+        var latest: [String: (directory: String, serverID: String, name: String, at: Date)] = [:]
+        for session in state.sessions.values where session.parentID == nil && !session.isChat && !session.directory.isEmpty {
+            guard let serverID = serverID(forSession: session.id) else { continue }
+            let activity = state.activity[session.id]
+            let at = [activity?.finishedAt, activity?.busySince].compactMap { $0 }.max() ?? .distantPast
+            let key = serverID + "\n" + session.directory
+            if let known = latest[key], known.at >= at { continue }
+            let server = servers.count > 1 ? serverLabel(forSession: session.id) : nil
+            latest[key] = (session.directory, serverID, [session.project, server].compactMap { $0 }.joined(separator: " · "), at)
+        }
+        return latest.values.sorted { $0.at != $1.at ? $0.at > $1.at : $0.name < $1.name }
+            .prefix(10).map { ($0.directory, $0.serverID, $0.name) }
     }
 
     func cancelVoice() {
@@ -1222,8 +1381,17 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let directory = known?.directory ?? (path.hasPrefix("/") ? path : nil)
         let serverID = known.flatMap { serverID(forSession: $0.id) }
             ?? (servers.contains { $0.isLocal } ? ChamberServer.localID : servers.first?.id)
-        guard let directory, let serverID, let client = clients[serverID], !prompt.isEmpty else {
+        guard let directory, let serverID else {
             host?.log.error("no project \"\(project)\" to start a session in")
+            host?.feedback.play(.failure)
+            return
+        }
+        startSession(in: directory, on: serverID, prompt: prompt)
+    }
+
+    private func startSession(in directory: String, on serverID: String, prompt: String) {
+        guard let client = clients[serverID], !prompt.isEmpty else {
+            host?.log.error("no connection to start a session in \(directory)")
             host?.feedback.play(.failure)
             return
         }
@@ -1249,6 +1417,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if merged != state { state = merged }
         announceNewPermissions()
         announceNewForms()
+        announceWorkflowApprovals()
 
         let next = state.phase(at: now)
         if next != phase { phase = next }
@@ -1303,16 +1472,25 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let current = Set(state.permissions.map(\.id))
         for gone in announcedPermissions.subtracting(current) { host?.hud.dismiss(id: hudID(gone)) }
         announcedPermissions.formIntersection(current)
+        announcedHeld = announcedHeld.filter { current.contains($0.key) }
 
         guard showsPermissionCards, let host else { return }
-        for permission in state.permissions where !announcedPermissions.contains(permission.id) {
+        for permission in state.permissions {
+            let held = state.heldReasons[permission.id]
+            if announcedPermissions.contains(permission.id) {
+                // Auto-approval says why it held a request after the card is up:
+                // the same id redraws the card in place with the reason.
+                guard let held, announcedHeld[permission.id] != held else { continue }
+            } else {
+                // A request must not wait behind the usage page.
+                if tab != .sessions { tab = .sessions }
+            }
             announcedPermissions.insert(permission.id)
-            // A request must not wait behind the usage page.
-            if tab != .sessions { tab = .sessions }
+            announcedHeld[permission.id] = held
             let session = state.sessions[permission.sessionID]
             let command = permission.resources.joined(separator: "\n")
             let verb = Formatting.permissionVerb(permission.action)
-            let meta = [session?.project, serverLabel(forSession: permission.sessionID)].compactMap { $0 }.joined(separator: " · ")
+            let meta = [held, session?.project, serverLabel(forSession: permission.sessionID)].compactMap { $0 }.joined(separator: " · ")
             let request = DropletHUDRequest(
                 id: hudID(permission.id),
                 duration: nil,
@@ -1509,6 +1687,85 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return actions
     }
 
+    // MARK: Workflows and failover
+
+    private func workflowHUDID(_ runID: String) -> String { "openchamber.workflow.\(runID)" }
+
+    /// A card for each run waiting for approval, until it is approved or
+    /// declined here or in OpenChamber.
+    private func announceWorkflowApprovals() {
+        let waiting = state.workflowsAwaitingApproval
+        let current = Set(waiting.map(\.id))
+        for gone in announcedWorkflows.subtracting(current) { host?.hud.dismiss(id: workflowHUDID(gone)) }
+        announcedWorkflows.formIntersection(current)
+
+        guard showsPermissionCards, let host else { return }
+        for run in waiting where !announcedWorkflows.contains(run.id) {
+            announcedWorkflows.insert(run.id)
+            if tab != .sessions { tab = .sessions }
+            let session = run.parentSessionID.flatMap { state.sessions[$0] }
+            let meta = [session?.project, run.parentSessionID.flatMap(serverLabel(forSession:))].compactMap { $0 }.joined(separator: " · ")
+            _ = host.hud.present(DropletHUDRequest(
+                id: workflowHUDID(run.id), duration: nil,
+                accessibilityLabel: "Workflow \(run.name) waits for your approval", isExpanded: true, expandedContentHeight: 104
+            ) {
+                NoticeStrip(motion: .waiting, symbol: "square.stack.3d.up.fill", label: "Workflow", tint: .orange)
+            } expanded: { [weak self] in
+                NoticeCard(
+                    provider: session?.providerID ?? "", symbol: "square.stack.3d.up.fill", tint: .orange,
+                    title: run.name, status: "Wants to run", meta: meta,
+                    detail: Formatting.workflowPlan(run), style: .text,
+                    actions: [
+                        NoticeAction(title: "Approve", role: .accent) { self?.decide(run, approve: true) },
+                        NoticeAction(title: "Decline", role: .quiet) { self?.decide(run, approve: false) },
+                    ],
+                    onOpen: { if let id = run.parentSessionID { self?.openSession(id) } }
+                )
+            })
+        }
+    }
+
+    func decide(_ run: WorkflowRun, approve: Bool) {
+        guard let serverID = servers.first(where: { serverStates[$0.id]?.activity.workflows[run.id] != nil })?.id,
+              let client = clients[serverID] else { return }
+        Task {
+            do {
+                try await client.workflow(run.id, approve ? "approve" : "decline")
+                host?.feedback.play(.success)
+            } catch {
+                host?.log.error("workflow \(approve ? "approval" : "decline") failed: \(error.localizedDescription)")
+                host?.feedback.play(.failure)
+            }
+        }
+    }
+
+    /// A run that finished or failed: news to read, so a notification. One
+    /// you stopped or declined says nothing.
+    private func announceWorkflowEnd(_ run: WorkflowRun) {
+        guard run.state == .completed || run.state == .failed else { return }
+        let failed = run.state == .failed
+        notify(id: "openchamber.workflow.end.\(run.id)", title: failed ? "\(run.name) failed" : "\(run.name) finished",
+               body: failed ? run.error ?? Formatting.workflowTally(run) : run.resultPreview.map { Formatting.tail($0, limit: 160) } ?? Formatting.workflowTally(run),
+               symbol: failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+               open: run.parentSessionID.map { id in { [weak self] in self?.openSession(id) } })
+    }
+
+    /// A session moved on when its account or model ran out.
+    private func announceFailover(_ failover: LimitFailover, on serverID: String) {
+        let title = state.sessions[failover.sessionID]?.title ?? "A session"
+        let body: String
+        switch failover.change {
+        case let .account(from, to):
+            body = "\(from.map { "\($0) ran out" } ?? "Its account ran out"); now on \(to)"
+        case let .model(from, toProvider, to):
+            let models = serverStates[serverID]?.models
+            let fromName = models?["\(failover.providerID)/\(from)"]?.name ?? from
+            body = "\(fromName) ran out; now on \(models?["\(toProvider)/\(to)"]?.name ?? to)"
+        }
+        notify(id: "openchamber.failover.\(failover.sessionID)", title: "\(title) switched", body: body,
+               symbol: "arrow.triangle.swap", open: { [weak self] in self?.openSession(failover.sessionID) })
+    }
+
     // MARK: Usage
 
     /// OpenChamber asks each provider's API on every call, and only Claude's
@@ -1545,9 +1802,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// One card per window and threshold until that window resets.
+    /// One notification per window and threshold until that window resets:
+    /// a message to read, so it waits in Droppy's banner stack, not on the notch.
     private func warnAboutUsage() {
-        guard warnsAboutUsage, let host else { return }
+        guard warnsAboutUsage else { return }
         for provider in usage {
             for window in provider.windows {
                 guard let used = window.usedPercent,
@@ -1555,10 +1813,36 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 let key = "\(provider.id).\(window.id).\(Int(threshold)).\(window.resetAt?.timeIntervalSince1970 ?? 0)"
                 guard usageWarnings.insert(key).inserted else { continue }
                 let name = "\(provider.name) \(Formatting.windowLabel(window, in: provider))"
-                _ = host.hud.present(DropletHUDRequest(id: "openchamber.usage", duration: 4, accessibilityLabel: "\(name) at \(Int(used))%") {
-                    UsageStrip(provider: provider.provider, percent: used, label: name)
-                })
+                notify(id: "openchamber.usage.\(key)", thread: "openchamber.usage", title: "\(name) at \(Int(used))%",
+                       body: Formatting.resetText(window.resetAt, now: Date()), symbol: "gauge.with.dots.needle.67percent",
+                       open: { [weak self] in self?.select(.usage); _ = self?.host?.shelf.open(revealing: Self.widgetID) })
             }
+        }
+    }
+
+    // MARK: Notifications
+
+    /// Posts a message to read into Droppy's banner stack. `open` runs when
+    /// the row or its Open button is clicked.
+    private func notify(id: String, thread: String? = nil, title: String, body: String?, symbol: String, open: (() -> Void)? = nil) {
+        guard let host else { return }
+        let posted = host.notifications.post(DropletNotification(
+            id: id, threadID: thread, title: title, body: body, systemImage: symbol,
+            actions: open == nil ? [] : [DropletNotificationAction(id: "open", title: "Open")]
+        ))
+        if posted, let open { notificationOpens[id] = open }
+    }
+
+    private func notificationEvent(_ event: DropletNotificationEvent) {
+        switch event {
+        case let .opened(id), let .action(id, _):
+            notificationOpens.removeValue(forKey: id)?()
+        case let .dismissed(id):
+            notificationOpens[id] = nil
+        case .shown:
+            break
+        @unknown default:
+            break
         }
     }
 
@@ -1692,8 +1976,9 @@ extension OpenchamberDroplet: ShelfWidgetProviding {
                     preferredPairedWidth: 240,
                     contentHeight: .fixed(176),
                     // The header's halves beside the camera: the status, and
-                    // up to three 24pt discs 6 apart.
-                    notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 24, besideExtent: 84)
+                    // 24pt discs 6 apart: new session and the two pages, and
+                    // the presenting eye while it is on.
+                    notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 24, besideExtent: presenting ? 114 : 84)
                 ),
                 searchKeywords: ["opencode", "agent", "session", "permission", "approve", "quota", "usage", "claude", "codex"]
             ),
@@ -1897,6 +2182,17 @@ private extension OpenchamberDroplet {
             return (day, TodayStats(day: day, seconds: hours * 3_600))
         })
         autoRuns["w1"] = AutoRun(sessionID: "w1", serverID: "remote", directory: "/home/me/work/api", until: now.addingTimeInterval(692), restore: "ask")
+        serverStates[mac.id]?.activity.apply(.workflowChanged(WorkflowRun(
+            id: "r1", parentSessionID: "s2", name: "Audit routes", state: .running,
+            phases: ["Read", "Check", "Report"], phase: 2, agents: 12, agentsDone: 5
+        )))
+        let pull = PullRef(owner: "openchamber", repo: "openchamber", number: 5412)
+        sessionPulls = ["s1": [pull]]
+        pullStates = PullStatus([
+            "item": ["kind": "pull", "owner": pull.owner, "repo": pull.repo, "number": pull.number],
+            "state": ["state": "open", "checks": ["state": "pending"]],
+        ]).map { [pull.key: $0] } ?? [:]
+        scheduledSessions = ["w1": "Nightly dependency check"]
         focusedSessionID = "s1"
         publish(now: now)
     }

@@ -259,3 +259,26 @@ private var relay: [String: Any] { [
     #expect(DesktopServers.listeningPorts(lsofOutput: output) == [57123, 62510, 8080])
     #expect(DesktopServers.listeningPorts(lsofOutput: "") == [])
 }
+
+@Test func aLinkedPullIsReadFromItsGitHubURL() {
+    #expect(PullRef(url: "https://github.com/JosueGalRe/openchamber-droplet/pull/12") == PullRef(owner: "JosueGalRe", repo: "openchamber-droplet", number: 12))
+    #expect(PullRef(url: "https://github.com/JosueGalRe/openchamber-droplet/issues/12") == nil)
+    #expect(PullRef(url: "https://gitlab.com/a/b/pull/3") == nil)
+}
+
+@Test func theUIStreamGivesItsIdScheduledRunsAndPullStates() {
+    #expect(UIEvent(sseData: #"{"type":"openchamber:event-stream-ready","properties":{"connectionId":"c1"}}"#) == .ready(connectionID: "c1"))
+    #expect(UIEvent(sseData: #"{"type":"openchamber:scheduled-task-ran","properties":{"projectId":"p","taskId":"t","status":"error","ranAt":1}}"#)
+        == .scheduledTaskRan(projectID: "p", taskID: "t", status: "error", sessionID: nil))
+    let states = UIEvent(sseData: #"""
+    {"type":"openchamber:tracked-items.changed","properties":{"states":[
+      {"key":"k","fetchedAt":1,"item":{"provider":"github","kind":"pull","owner":"o","repo":"r","number":7},
+       "state":{"state":"open","checks":{"state":"failure","total":3,"failure":1}}},
+      {"key":"i","fetchedAt":1,"item":{"provider":"github","kind":"issue","owner":"o","repo":"r","number":8},"state":{"state":"open"}}]}}
+    """#)
+    guard case let .pulls(pulls) = states else { Issue.record("no pulls"); return }
+    #expect(pulls.count == 1)
+    #expect(pulls.first?.pull == PullRef(owner: "o", repo: "r", number: 7))
+    #expect(pulls.first?.checks == .failure)
+    #expect(UIEvent(sseData: #"{"type":"openchamber:heartbeat","properties":{}}"#) == nil)
+}
