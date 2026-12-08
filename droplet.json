@@ -7,7 +7,7 @@
   "category": "Productivity",
   "kit": {
     "abi": 1,
-    "minAPI": "1.30.0"
+    "minAPI": "1.35.0"
   },
   "minAppVersion": "16.0.1",
   "capabilities": [
@@ -16,7 +16,7 @@
     "shelf-write",
     "global-shortcuts",
     "lock-screen",
-    "menu-bar",
+    "command-center",
     "expanded-surface",
     "microphone",
     "speech-recognition"
@@ -27,8 +27,7 @@
     "expanded-surface",
     "settings-pane",
     "hud",
-    "lock-screen-status",
-    "menu-bar-extra"
+    "lock-screen-status"
   ],
   "icon": "Openchamber.icon",
   "creator": {

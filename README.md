@@ -103,8 +103,8 @@ resets. You get a notice on the notch as a window passes 80% and again at 95%.
 <table>
   <tr>
     <td align="center" width="42%" rowspan="2">
-      <img src="docs/images/menu-bar.png" width="282" alt="The menu bar extra: Needs you, three session titles and Claude's weekly usage"><br>
-      <sub><b>Menu bar</b>: where things stand, running sessions to jump into, your quota</sub>
+      <img src="docs/images/menu-bar.png" width="282" alt="The Command Center detail: Needs you, three session titles and Claude's weekly usage"><br>
+      <sub><b>Command Center</b>: where things stand, running sessions to jump into, your quota</sub>
     </td>
     <td align="center" width="58%">
       <img src="docs/images/live-activity.png" width="400" alt="The live activity beside the notch: the OpenChamber glyph and a raised hand with a count of 1"><br>

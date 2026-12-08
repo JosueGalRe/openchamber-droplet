@@ -176,6 +176,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var newsHUDs: Set<String> = []
     private let activitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
     private let lockScreenSubject = CurrentValueSubject<LockScreenStatusEntry?, Never>(nil)
+    private let menuBarSubject = CurrentValueSubject<DropletCommandCenterLiveStatus?, Never>(nil)
 
     // MARK: Lifecycle
 
@@ -247,6 +248,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if focusPresentation != nil { host?.notchSurface.dismissExpandedSurface(Self.focusSurfaceID) }
         activitySubject.send(nil)
         lockScreenSubject.send(nil)
+        menuBarSubject.send(nil)
         host = nil
     }
 
@@ -278,6 +280,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     var showsNewsCards: Bool {
         host?.preferences.value(forKey: "newsCards", default: true) ?? true
+    }
+
+    var showsMenuBarStatus: Bool {
+        host?.preferences.value(forKey: "menuBarStatus", default: true) ?? true
     }
 
     var recapsAway: Bool {
@@ -330,6 +336,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     func setPreference<Value: Codable>(_ value: Value, forKey key: String) {
         host?.preferences.setValue(value, forKey: key)
         objectWillChange.send()
+        publish()
     }
 
     /// Reads OpenChamber Desktop's servers again and reconnects to each.
@@ -1442,6 +1449,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 roundedBottomText: "OpenChamber"
             ))
         }
+        menuBarSubject.send(showsMenuBarStatus ? Self.menuBarStatus(of: phase) : nil)
         updateStuck(now: now)
         updateTicker()
     }
@@ -1861,6 +1869,31 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
+    /// `1 needs you · 3 running`: the whole state, so a list under it is not read as all waiting.
+    /// `short` leaves out what runs.
+    func standing(at now: Date, short: Bool = false) -> String {
+        guard case let .waiting(count) = phase else { return Self.summary(of: phase, now: now) }
+        let busy = short ? 0 : state.busySessionIDs.count
+        return (["\(count) \(count == 1 ? "needs" : "need") you"] + (busy > 0 ? ["\(busy) running"] : [])).joined(separator: " · ")
+    }
+
+    /// The readout beside Droppy's menu bar icon, as short as it gets: how
+    /// many need you, else how many run, and nothing when nothing does.
+    static func menuBarStatus(of phase: ActivityPhase) -> DropletCommandCenterLiveStatus? {
+        switch phase {
+        case let .waiting(count):
+            .init(text: "\(count)", systemImage: "hand.raised.fill", accessibilityLabel: "OpenChamber: \(count) waiting for you", tintHex: "#FF9F0A")
+        case .failed:
+            .init(text: "Failed", systemImage: "exclamationmark.triangle.fill", accessibilityLabel: "OpenChamber: a turn failed", tintHex: "#FF453A")
+        case .retrying:
+            .init(text: "Retry", systemImage: "arrow.clockwise", accessibilityLabel: "OpenChamber: retrying")
+        case let .working(sessions, _):
+            .init(text: "\(sessions)", systemImage: "cube.fill", accessibilityLabel: "OpenChamber: \(sessions) running")
+        case .finishing, .idle:
+            nil
+        }
+    }
+
     /// The band the notch row asks for: agents at work run and end; a session
     /// waiting on you or one that failed is something to act on now.
     static func band(of phase: ActivityPhase) -> DropletLiveActivityPriority {
@@ -2084,7 +2117,7 @@ enum LinkAction {
     }
 }
 
-// MARK: - HUD, lock screen, menu bar
+// MARK: - HUD, lock screen, Command Center
 
 extension OpenchamberDroplet: HUDPresenting {}
 
@@ -2094,13 +2127,24 @@ extension OpenchamberDroplet: LockScreenStatusProviding {
     }
 }
 
-extension OpenchamberDroplet: MenuBarExtraProviding {
-    public func makeMenuBarExtra() -> MenuBarExtraDescriptor? {
-        guard !servers.isEmpty else { return nil }
-        return MenuBarExtraDescriptor(title: "OpenChamber", systemImage: "cube") { [weak self] in
-            guard let self else { return AnyView(EmptyView()) }
-            return AnyView(MenuBarSummary(droplet: self))
-        }
+extension OpenchamberDroplet: CommandCenterTileProviding {
+    public var commandCenterTiles: [DropletCommandCenterTileDescriptor] {
+        [DropletCommandCenterTileDescriptor(
+            id: "sessions", title: "OpenChamber", subtitle: "The sessions that run or need you", systemImage: "cube",
+            supportedSizes: [.small, .wide, .large, .hero], defaultSize: .large, supportsDetailPopover: true
+        )]
+    }
+
+    public func makeCommandCenterTileView(_ tileID: DropletCommandCenterTileID, context: DropletCommandCenterTileContext) -> AnyView {
+        AnyView(SessionsTile(droplet: self, context: context))
+    }
+
+    public func makeCommandCenterDetailPopover(_ tileID: DropletCommandCenterTileID, context: DropletCommandCenterDetailContext) -> AnyView? {
+        AnyView(SessionsDetail(droplet: self, context: context))
+    }
+
+    public var commandCenterLiveStatus: AnyPublisher<DropletCommandCenterLiveStatus?, Never> {
+        menuBarSubject.removeDuplicates().eraseToAnyPublisher()
     }
 }
 

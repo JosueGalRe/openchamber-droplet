@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "Openchamber", type: .dynamic, targets: ["Openchamber"])
     ],
     dependencies: [
-        .package(url: "https://gitlab.com/droppyformac1/droppykit.git", from: "1.30.0")
+        .package(url: "https://gitlab.com/droppyformac1/droppykit.git", from: "1.35.0")
     ],
     targets: [
         .target(

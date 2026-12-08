@@ -2280,22 +2280,80 @@ struct UsageStrip: View {
     }
 }
 
-// MARK: - Menu bar
+// MARK: - Command Center
 
-struct MenuBarSummary: View {
+/// The Command Center tile: where things stand when it is small, the sessions
+/// that need you or run when it has room for rows.
+struct SessionsTile: View {
     @ObservedObject var droplet: OpenchamberDroplet
+    let context: DropletCommandCenterTileContext
+
+    var body: some View {
+        // Hidden, the clock needs no second hand.
+        TimelineView(.periodic(from: .now, by: context.isLive ? 1 : 60)) { timeline in
+            switch context.size {
+            case .large, .hero:
+                DropletCommandCenterListTile(
+                    title: droplet.standing(at: timeline.date, short: context.size == .large), systemImage: "cube", items: items(at: timeline.date),
+                    emptyText: droplet.servers.isEmpty ? "No servers found" : "Nothing running",
+                    accentColor: tint ?? AdaptiveColors.selectionBlueAuto, isEditing: context.isEditing,
+                    headerActionSymbol: "ellipsis", onHeaderAction: context.openDetail
+                ) { id in
+                    droplet.openSession(id)
+                    context.dismissPanel()
+                }
+            default:
+                DropletCommandCenterActionTile(
+                    title: "OpenChamber", subtitle: droplet.standing(at: timeline.date, short: true), systemImage: "cube", accentColor: tint,
+                    target: context.target, isEditing: context.isEditing, action: context.openDetail
+                )
+            }
+        }
+    }
+
+    /// Nil when there is nothing to look at.
+    private var tint: Color? {
+        switch droplet.phase {
+        case .waiting: .orange
+        case .failed: .red
+        case .idle: nil
+        case .working, .retrying, .finishing: AdaptiveColors.selectionBlueAuto
+        }
+    }
+
+    /// The four rows a tile two cells tall has room for.
+    private func items(at now: Date) -> [DropletCommandCenterListItem] {
+        let state = droplet.state
+        let waiting = Set(state.waitingSessionIDs)
+        return state.liveSessionIDs.prefix(4).map { id in
+            let needsYou = waiting.contains(id)
+            let elapsed = state.activity[id]?.busySince.map { Formatting.elapsed(now.timeIntervalSince($0)) }
+            return DropletCommandCenterListItem(
+                id: id, title: state.sessions[id]?.title ?? "Session",
+                // A 2x2 row is all title.
+                trailingText: context.size == .hero ? (needsYou ? "Needs you" : elapsed) : nil,
+                systemImage: needsYou ? "hand.raised.fill" : "play.fill", isSelected: needsYou
+            )
+        }
+    }
+}
+
+/// What the tile opens: the sessions with your tightest usage window.
+struct SessionsDetail: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let context: DropletCommandCenterDetailContext
 
     var body: some View {
         let state = droplet.state
         let waiting = Set(state.waitingSessionIDs)
-        // What needs you first, then the rest of what is running.
-        let ids = (state.waitingSessionIDs + state.busySessionIDs)
-            .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         VStack(alignment: .leading, spacing: DroppySpacing.xs) {
-            Text(verbatim: header)
+            Text(verbatim: droplet.standing(at: Date()))
                 .font(.system(size: 13, weight: .semibold))
-            ForEach(ids.prefix(5), id: \.self) { id in
-                Button { droplet.openSession(id) } label: {
+            ForEach(state.liveSessionIDs.prefix(5), id: \.self) { id in
+                Button {
+                    droplet.openSession(id)
+                    context.dismissPanel()
+                } label: {
                     HStack(spacing: DroppySpacing.xsm) {
                         Text(state.sessions[id]?.title ?? "Session").lineLimit(1)
                         if waiting.contains(id) {
@@ -2321,13 +2379,6 @@ struct MenuBarSummary: View {
         .padding(.vertical, DroppySpacing.xs)
         .frame(minWidth: 260, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// `1 needs you · 3 running`: the whole state, so the list under it is not read as all waiting.
-    private var header: String {
-        guard case let .waiting(count) = droplet.phase else { return OpenchamberDroplet.summary(of: droplet.phase, now: Date()) }
-        let busy = droplet.state.busySessionIDs.count
-        return (["\(count) \(count == 1 ? "needs" : "need") you"] + (busy > 0 ? ["\(busy) running"] : [])).joined(separator: " · ")
     }
 }
 
@@ -2358,7 +2409,6 @@ struct OpenchamberSettings: View {
                         infoTip: "The servers and tokens OpenChamber Desktop already uses, read from ~/.config/openchamber/settings.json. A host is reached at its own address first and through OpenChamber's relay when that does not answer."
                     ) {
                         Button("Reload") { droplet.reloadServers() }
-                            .buttonStyle(.bordered)
                     }
                 }
             }
@@ -2410,6 +2460,7 @@ struct OpenchamberSettings: View {
                             infoTip: index == 0 ? "Buttons on a finished or failed turn's card, sent to the session as they read. The first is the accented one; leave one empty to drop it." : nil
                         ) {
                             TextField("", text: quickReply(index), prompt: Text(OpenchamberDroplet.defaultQuickReplies[index]))
+                                .dropletGlassTextField()
                                 .frame(maxWidth: 220)
                         }
                     }
@@ -2428,7 +2479,6 @@ struct OpenchamberSettings: View {
                             Text("Ready").foregroundStyle(.secondary)
                         } else {
                             Button("Allow microphone") { Task { await droplet.requestVoicePermissions() } }
-                                .buttonStyle(.bordered)
                         }
                     }
                 }
@@ -2488,9 +2538,20 @@ struct OpenchamberSettings: View {
                                     forType: .string
                                 )
                             }
-                            .buttonStyle(.bordered)
                         }
                     }
+                }
+            }
+
+            DropletSettingsSection {
+                settingsSectionHeader("Menu bar")
+            } content: {
+                DropletSettingsCard {
+                    DropletToggleRow(
+                        title: "Count sessions beside Droppy's icon",
+                        subtitle: "How many need you, else how many run. Nothing while nothing does.",
+                        isOn: preference("menuBarStatus", value: droplet.showsMenuBarStatus)
+                    )
                 }
             }
 

@@ -293,6 +293,20 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.waitingSessionIDs == ["s2"])
 }
 
+@Test @MainActor func theCommandCenterListsWhatNeedsYouFirstAndEachSessionOnce() {
+    let state = state(after: [
+        wire("session.execution.started", ["sessionID": "s1"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(5), ["sessionID": "s2"]),
+        wire("permission.asked", ["id": "p1", "sessionID": "s2", "action": "bash"]),
+    ])
+    #expect(state.liveSessionIDs == ["s2", "s1"])
+
+    #expect(OpenchamberDroplet.menuBarStatus(of: state.phase(at: t0))?.text == "1")
+    #expect(OpenchamberDroplet.menuBarStatus(of: .working(sessions: 3, since: t0))?.text == "3")
+    // Nothing to say leaves the menu bar alone.
+    #expect(OpenchamberDroplet.menuBarStatus(of: .idle) == nil)
+}
+
 @Test func aRecoveredTurnGoesUnderWhatWasHeardLive() {
     var state = state(after: [
         wire("session.tool.input.started", ["sessionID": "s1", "id": "c3", "name": "shell"]),

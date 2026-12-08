@@ -402,6 +402,12 @@ struct ActivityState: Equatable, Sendable {
             + workflowsAwaitingApproval.compactMap(\.parentSessionID)).filter { seen.insert($0).inserted }
     }
 
+    /// What needs you first, then the rest of what is running.
+    var liveSessionIDs: [String] {
+        let waiting = waitingSessionIDs
+        return waiting + busySessionIDs.filter { !waiting.contains($0) }
+    }
+
     /// Every server's state as one, for the notch. Each server keeps its own
     /// state so a seed from one never wipes another's pending requests.
     static func merged(_ states: [ActivityState]) -> ActivityState {

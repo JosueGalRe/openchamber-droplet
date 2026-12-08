@@ -11,7 +11,8 @@
 - Added a + to the header that starts a session by voice in a recent project.
 - Asked the notch for the progress band while agents work and the attention band while one waits on you or failed, with the time worked or waited, so the row is no longer outranked by any other droplet's status row and stays up while it waits.
 - Bounded the port lookup for this Mac's server to five seconds.
-- Requires a Droppy with DroppyKit 1.30 or later.
+- Replaced the menu bar extra with a Command Center tile in four sizes, with the sessions that need you or run as rows, and a count beside Droppy's menu bar icon.
+- Requires a Droppy with DroppyKit 1.35 or later.
 
 ## [1.1.0] - 2026-11-29
 
