@@ -24,6 +24,11 @@ struct SessionInfo: Equatable, Sendable {
     var variant: String? = nil
     /// The project an OpenCode worktree belongs to, from the server's catalog.
     var projectName: String? = nil
+    var links = SessionLinks()
+    var isArchived = false
+
+    /// The session this one works for: a subagent's, or the one that handed it work.
+    var ownerID: String? { parentID ?? links.ownerID }
 
     /// How OpenChamber's sidebar names a project: its folder, the project's
     /// for an OpenCode worktree, and `Chat` for one of its chats, whose folder is only an id.
@@ -38,6 +43,16 @@ struct SessionInfo: Equatable, Sendable {
         return folder.lastPathComponent.hasPrefix("session-")
             && (folder.deletingLastPathComponent as NSString).lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil
     }
+}
+
+/// What OpenChamber keeps about a session in its metadata.
+struct SessionLinks: Equatable, Sendable {
+    /// The session that started this one for part of its own work (`ownWork`),
+    /// or the session or run a workflow's agent works for. Unlike a subagent,
+    /// it runs whether or not its owner does.
+    var ownerID: String? = nil
+    /// What a lead asks you, all its open questions as one.
+    var question: PendingForm? = nil
 }
 
 /// One tool call in the strip of recent calls a session row shows.
@@ -268,8 +283,8 @@ enum ActivityEvent: Equatable, Sendable {
     /// Any other event about the session, reasoning deltas included: proof
     /// it is alive, which is all a stuck check needs. The reducer ignores it.
     case heard(sessionID: String)
-    /// `session.created`, `session.renamed`, `session.agent.selected` and
-    /// `session.model.selected`: whatever changed, nil for what did not.
+    /// `session.created`, `session.renamed`, `session.model.selected` and the
+    /// like: whatever changed, nil for what did not.
     case sessionChanged(SessionChange)
     case permissionAsked(PendingPermission)
     case permissionSettled(sessionID: String, requestID: String)
@@ -356,6 +371,8 @@ struct SessionChange: Equatable, Sendable {
     var modelID: String?
     var agent: String?
     var variant: String? = nil
+    var links: SessionLinks? = nil
+    var isArchived: Bool? = nil
 }
 
 /// The one thing the notch says, derived from the whole state.
@@ -393,13 +410,26 @@ struct ActivityState: Equatable, Sendable {
     /// How long a failure keeps the notch before it stands down on its own.
     static let failureTTL: TimeInterval = 10 * 60
 
-    var pendingCount: Int { permissions.count + forms.count + pages.count + workflowsAwaitingApproval.count }
+    var pendingCount: Int { permissions.count + forms.count + pages.count + workflowsAwaitingApproval.count + leadQuestions.count }
 
-    /// Sessions waiting on you, permissions first, each once.
-    var waitingSessionIDs: [String] {
+    /// Sessions that cannot go on without you, permissions first, each once.
+    var blockedSessionIDs: [String] {
         var seen = Set<String>()
         return (permissions.map(\.sessionID) + forms.map(\.sessionID) + pages.map(\.sessionID)
             + workflowsAwaitingApproval.compactMap(\.parentSessionID)).filter { seen.insert($0).inserted }
+    }
+
+    /// Sessions waiting on you: the blocked ones, then the leads with a
+    /// question, which go on with the rest of their work.
+    var waitingSessionIDs: [String] {
+        let blocked = blockedSessionIDs
+        return blocked + leadQuestions.map(\.sessionID).filter { !blocked.contains($0) }
+    }
+
+    /// What each lead asks. A subagent copies its lead's metadata, so a
+    /// session with a parent is never one.
+    var leadQuestions: [PendingForm] {
+        sessions.values.filter { $0.parentID == nil && !$0.isArchived }.compactMap(\.links.question).sorted { $0.id < $1.id }
     }
 
     /// What needs you first, then the rest of what is running.
@@ -581,6 +611,8 @@ struct ActivityState: Equatable, Sendable {
                 info.variant = change.variant
             }
             if let agent = change.agent { info.agent = agent }
+            if let links = change.links { info.links = links }
+            if let isArchived = change.isArchived { info.isArchived = isArchived }
             info.projectName = projectName(of: info.directory)
             // Only a session we know, or one being created, gets a record:
             // a rename of a session we never listed waits for the lookup.
@@ -775,6 +807,14 @@ enum ActivityWire {
             }
             return .limitFailover(LimitFailover(sessionID: sessionID, providerID: providerID, change: change))
         }
+        if type == "openchamber:session-metadata" || type == "openchamber:session-archived" {
+            guard let properties = payload["properties"] as? [String: Any], let id = properties["sessionID"] as? String else { return nil }
+            return .sessionChanged(SessionChange(
+                sessionID: id,
+                links: properties["metadata"].map { links(from: $0, sessionID: id) },
+                isArchived: properties["archivedAt"].map { $0 is NSNumber }
+            ))
+        }
         if type == "openchamber:workflow-run" {
             guard let run = (payload["properties"] as? [String: Any])?["run"] as? [String: Any] else { return nil }
             return workflowRun(from: run).map(ActivityEvent.workflowChanged)
@@ -810,7 +850,9 @@ enum ActivityWire {
             guard let sessionID, let callID = data["id"] as? String else { return nil }
             let input = data["input"] as? [String: Any] ?? [:]
             return .toolCalled(sessionID: sessionID, callID: callID, name: data["name"] as? String, target: target(of: input), detail: detail(of: input))
-        case "session.created", "session.renamed", "session.agent.selected", "session.model.selected":
+        case "session.archived", "session.unarchived":
+            return sessionID.map { .sessionChanged(SessionChange(sessionID: $0, isArchived: type == "session.archived")) }
+        case "session.created", "session.renamed", "session.agent.selected", "session.model.selected", "session.metadata.updated":
             guard let sessionID else { return nil }
             let model = data["model"] as? [String: Any]
             return .sessionChanged(SessionChange(
@@ -821,7 +863,8 @@ enum ActivityWire {
                 providerID: model?["providerID"] as? String,
                 modelID: model?["id"] as? String,
                 agent: data["agent"] as? String,
-                variant: model?["variant"] as? String
+                variant: model?["variant"] as? String,
+                links: data["metadata"].map { links(from: $0, sessionID: sessionID) }
             ))
         case "session.text.ended":
             guard let sessionID, let text = (data["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -960,7 +1003,33 @@ enum ActivityWire {
             providerID: model?["providerID"] as? String,
             modelID: model?["id"] as? String,
             agent: record["agent"] as? String,
-            variant: model?["variant"] as? String
+            variant: model?["variant"] as? String,
+            links: links(from: record["metadata"], sessionID: id),
+            isArchived: (record["time"] as? [String: Any])?["archived"] is NSNumber
+        )
+    }
+
+    /// The `openchamber` part of a session's metadata.
+    static func links(from metadata: Any?, sessionID: String) -> SessionLinks {
+        let openchamber = (metadata as? [String: Any])?["openchamber"] as? [String: Any]
+        let isOwned = ["operator-child", "workflow-agent"].contains(openchamber?["kind"] as? String)
+
+        let lead = openchamber?["lead"] as? [String: Any]
+        let answered = lead?["answered"] as? [String] ?? []
+        var keys: [String] = []
+        var texts: [String] = []
+        for question in (lead?["digest"] as? [String: Any])?["questions"] as? [[String: Any]] ?? [] {
+            guard let id = question["id"] as? String, let at = question["at"] as? Int, !answered.contains("\(id)@\(at)"),
+                  let text = [question["question"], question["title"]].compactMap({ $0 as? String }).first(where: { !$0.isEmpty }) else { continue }
+            keys.append("\(id)@\(at)")
+            texts.append(text)
+        }
+        return SessionLinks(
+            ownerID: isOwned ? openchamber?["parentID"] as? String : nil,
+            // Named after its questions, so another one is a new card.
+            question: texts.first.map {
+                PendingForm(id: "\(sessionID):\(keys.joined(separator: ","))", sessionID: sessionID, title: $0, moreQuestions: texts.count - 1)
+            }
         )
     }
 

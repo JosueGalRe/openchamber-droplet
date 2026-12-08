@@ -420,8 +420,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 serverStates[server.id]?.route = route.description
                 setConnection(.connecting, for: server.id)
                 apply(try await client.seed(), from: server.id)
-                let sessions = try await client.recentSessions()
-                apply(.sessionsListed(sessions), from: server.id)
+                let sessions = try await listSessions(client, serverID: server.id)
                 // Turns already running have steps and words the stream will not repeat.
                 for (id, activity) in serverStates[server.id]?.activity.activity ?? [:] where activity.isBusy {
                     lookUpTurn(forSession: id)
@@ -459,7 +458,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 for try await frame in stream {
                     switch frame {
                     case let .ready(replayReset):
-                        if replayReset { apply(try await client.seed(), from: server.id) }
+                        if replayReset {
+                            apply(try await client.seed(), from: server.id)
+                            _ = try await listSessions(client, serverID: server.id)
+                        }
                     case let .event(event, eventID):
                         if let eventID { lastEventID = eventID }
                         if let event { apply(event, from: server.id) }
@@ -530,6 +532,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             throw error
         }
         return .relay(tunnel)
+    }
+
+    /// Takes in the server's recent sessions. A lead that left them while the
+    /// feed was down asks nothing any more.
+    private func listSessions(_ client: OpenChamberClient, serverID: String) async throws -> [SessionInfo] {
+        let sessions = try await client.recentSessions()
+        let asking = serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? []
+        for id in Set(asking).subtracting(sessions.map(\.id)) {
+            apply(.sessionChanged(SessionChange(sessionID: id, isArchived: true)), from: serverID)
+        }
+        apply(.sessionsListed(sessions), from: serverID)
+        return sessions
     }
 
     private func setConnection(_ connection: Connection, for serverID: String) {
@@ -928,17 +942,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     // MARK: Talking back
 
     /// Who a reply that names no session goes to: the one open over the shelf,
-    /// else the one that waits on you, else the one that finished in the last
-    /// half hour, else the one that has run longest.
+    /// else the one that cannot go on without you, else the one that finished
+    /// in the last half hour, else a lead with a question, else the one that
+    /// has run longest.
     var replyTarget: String? {
         if let focusedSessionID { return focusedSessionID }
-        if let waiting = state.waitingSessionIDs.first { return waiting }
+        if let blocked = state.blockedSessionIDs.first { return blocked }
         let finished = state.activity
-            .filter { state.sessions[$0.key]?.parentID == nil }
+            .filter { state.sessions[$0.key]?.ownerID == nil }
             .compactMap { id, activity in activity.finishedAt.map { (id, $0) } }
             .max { $0.1 < $1.1 }
         if let finished, Date().timeIntervalSince(finished.1) < 30 * 60 { return finished.0 }
-        return state.busySessionIDs.first
+        return state.waitingSessionIDs.first ?? state.busySessionIDs.first
     }
 
     /// Sends a session a message; one that is busy gets it when its turn ends.
@@ -1110,9 +1125,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// What looks stuck now, and a card for each new one. A session waiting
     /// on you, retrying or compacting is not stuck.
     private func updateStuck(now: Date) {
-        let waiting = Set(state.waitingSessionIDs)
+        let blocked = Set(state.blockedSessionIDs)
         var next: [String: StuckReason] = [:]
-        for id in state.busySessionIDs where !waiting.contains(id) {
+        for id in state.busySessionIDs where !blocked.contains(id) {
             guard let activity = state.activity[id], activity.retry == nil, !activity.compacting else { continue }
             let since = activity.busySince ?? now
             let quiet = now.timeIntervalSince(lastHeard[id] ?? since)
@@ -1365,7 +1380,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// session a reply would go to.
     private func clipboardTarget(for text: String) -> String? {
         let named = state.sessions.values
-            .filter { $0.parentID == nil && !$0.directory.isEmpty && (text.contains($0.directory) || !$0.isChat && text.contains("/\($0.folder)/")) }
+            .filter { $0.ownerID == nil && !$0.directory.isEmpty && (text.contains($0.directory) || !$0.isChat && text.contains("/\($0.folder)/")) }
             .max { lhs, rhs in
                 let a = state.activity[lhs.id], b = state.activity[rhs.id]
                 return (a?.isBusy == true ? 1 : 0, a?.finishedAt ?? .distantPast) < (b?.isBusy == true ? 1 : 0, b?.finishedAt ?? .distantPast)
@@ -1536,15 +1551,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// A card when a turn ends or fails, the way OpenChamber's own notifications
     /// word it: the session, its project, and the last message or the error.
     /// A subagent's turn is part of its parent's, and a session we have no
-    /// record of yet could be one, so neither says anything.
+    /// record of yet could be one, so neither says anything. A session that
+    /// works for another reports to it, not to you: only its lines count.
     private func announceEnd(of id: String, outcome: ExecutionOutcome, error: String?, turn: TimeInterval?) {
         guard outcome != .interrupted, let host, let session = state.sessions[id], session.parentID == nil else { return }
         let place = [session.project, serverLabel(forSession: id)].compactMap { $0 }
         let open: @MainActor () -> Void = { [weak self] in self?.openSession(id) }
         // Whether a card may show; what the turn changed is counted either way.
-        let showsCard = !openChamberIsInFront
+        let showsCard = !openChamberIsInFront && session.ownerID == nil
         let last = state.activity[id]?.lastText
-        if awayWatcher?.awaySince != nil, recapsAway {
+        if awayWatcher?.awaySince != nil, recapsAway, session.ownerID == nil {
             noteWhileAway(id, title: session.title, failed: outcome == .failed, text: outcome == .failed ? error : last, directory: session.directory)
         }
         let replies = Array(quickReplies.prefix(3))
@@ -1640,10 +1656,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     /// A card for each new question, up until it is answered. Forms can hold
-    /// any number of fields, and pages and secrets are drawn by OpenChamber,
-    /// so all but a one-pick form are answered there.
+    /// any number of fields, and pages, secrets and a lead's questions are
+    /// drawn by OpenChamber, so all but a one-pick form are answered there.
     private func announceNewForms() {
-        let asks = state.forms + state.pages
+        let asks = state.forms + state.pages + state.leadQuestions
         let current = Set(asks.map(\.id))
         for gone in announcedForms.subtracting(current) { host?.hud.dismiss(id: formHUDID(gone)) }
         announcedForms.formIntersection(current)

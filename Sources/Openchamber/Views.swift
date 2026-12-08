@@ -41,10 +41,10 @@ enum Formatting {
         return [model, agent, server].compactMap { $0 }.joined(separator: " · ")
     }
 
-    /// `↳ Port NVR Administration 2b.2`: the session a subagent works for,
+    /// `↳ Port NVR Administration 2b.2`: the session this one works for,
     /// where a main session shows its project.
     static func parent(of session: SessionInfo?, in state: ActivityState) -> String? {
-        session?.parentID.map { "↳ " + (state.sessions[$0]?.title ?? "Subagent") }
+        session?.ownerID.map { "↳ " + (state.sessions[$0]?.title ?? "Subagent") }
     }
 
     /// `5-hour limit`, `Weekly · all models`, `Weekly · Fable`.
@@ -527,7 +527,9 @@ private struct SessionsPage: View {
     private var state: ActivityState { droplet.state }
 
     var body: some View {
-        let busy = state.busySessionIDs
+        let ask = state.leadQuestions.first
+        // A lead's question stands for it, and leaves room for what runs.
+        let busy = state.busySessionIDs.filter { $0 != ask?.sessionID }
         if let permission = state.permissions.first {
             ApprovalView(droplet: droplet, permission: permission, context: context)
             let others = busy.filter { $0 != permission.sessionID }
@@ -539,9 +541,11 @@ private struct SessionsPage: View {
             FormView(droplet: droplet, form: form, context: context)
         } else if let run = state.workflowsAwaitingApproval.first {
             WorkflowApproval(droplet: droplet, run: run, context: context)
-        } else if busy.count == 1 {
+        } else if let ask, busy.isEmpty {
+            FormView(droplet: droplet, form: ask, context: context)
+        } else if busy.count == 1, ask == nil {
             SessionHero(droplet: droplet, sessionID: busy[0], context: context)
-        } else if busy.count > 1 {
+        } else if !busy.isEmpty {
             VStack(alignment: .leading, spacing: DroppySpacing.smd) {
                 if let open = expanded, busy.contains(open) {
                     let others = Array(busy.filter { $0 != open }.suffix(2).reversed())
@@ -557,8 +561,12 @@ private struct SessionsPage: View {
                     // every one shows up to five and the last counts the rest.
                     // A running workflow takes the first line for all its agents.
                     let runs = state.workflows.values.filter { $0.state == .running }.sorted { $0.name < $1.name }
-                    let oneLine = busy.count + min(runs.count, 1) > 3
-                    let rows = Array(busy.suffix((oneLine ? 5 : 3) - min(runs.count, 1)).reversed())
+                    let lines = min(runs.count, 1) + (ask == nil ? 0 : 1)
+                    let oneLine = busy.count + lines > 3
+                    let rows = Array(busy.suffix((oneLine ? 5 : 3) - lines).reversed())
+                    if let ask {
+                        LeadLine(droplet: droplet, ask: ask, more: state.leadQuestions.count - 1)
+                    }
                     if let run = runs.first {
                         WorkflowLine(droplet: droplet, run: run, more: runs.count - 1)
                     }
@@ -762,7 +770,7 @@ private struct SessionLine: View {
                 AgentMark(provider: session?.providerID ?? "", size: 16)
                 if oneLine {
                     // No room for the parent's name on one line: the arrow says subagent.
-                    (Text(verbatim: session?.parentID == nil ? "" : "↳ ")
+                    (Text(verbatim: session?.ownerID == nil ? "" : "↳ ")
                         .font(.system(size: 13))
                         .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                         + title + Text(verbatim: doing.map { "  " + $0 } ?? "")
@@ -1089,6 +1097,41 @@ private struct WorkflowApproval: View {
                 NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
             ], wash: context)
         }
+    }
+}
+
+/// What a lead asks, as the first line over the sessions that run.
+private struct LeadLine: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let ask: PendingForm
+    var more = 0
+
+    var body: some View {
+        HStack(spacing: DroppySpacing.sm) {
+            Image(systemName: "questionmark.bubble.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.orange)
+                .frame(width: 16)
+            (Text(droplet.state.sessions[ask.sessionID]?.title ?? "A lead")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                + Text(verbatim: "  ") + Text(Formatting.inlineMarkdown(ask.title))
+                .font(.system(size: 12))
+                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
+            Spacer(minLength: DroppySpacing.sm)
+            if ask.moreQuestions + more > 0 {
+                Text(verbatim: "+\(ask.moreQuestions + more)")
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                    .fixedSize()
+            }
+        }
+        .lineLimit(1)
+        .contentShape(Rectangle())
+        .onTapGesture { droplet.openSession(ask.sessionID) }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
     }
 }
 

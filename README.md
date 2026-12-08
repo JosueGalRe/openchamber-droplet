@@ -60,8 +60,9 @@ widget keeps every pending request, with **Always** for the ones you trust.
 </p>
 
 Cards also tell you when a turn ends, with the lines and files it changed, when it fails,
-and when it asks you a question; a question with a short list of answers is answered from
-its card. They stay quiet while OpenChamber is the app in front, and each kind has its own
+and when it or a lead asks you a question; a question with a short list of answers is
+answered from its card. A session an agent started for its own work reports to that agent
+and gets no card when it ends. Cards stay quiet while OpenChamber is the app in front, and each kind has its own
 switch.
 
 <p align="center">

@@ -293,6 +293,65 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.waitingSessionIDs == ["s2"])
 }
 
+@Test func aLeadsOpenQuestionsWaitOnYouAsOne() {
+    func lead(answered: [String] = []) -> [String: Any] {
+        ["openchamber": ["lead": ["at": ms(t0), "answered": answered, "digest": ["updatedAt": ms(t0), "questions": [
+            ["id": "relay", "title": "Relay", "question": "Ship it now?", "at": 5],
+            ["id": "name", "title": "What to call it", "question": "", "at": 7],
+        ]]]]]
+    }
+    var state = state(after: [
+        wire("session.created", ["sessionID": "lead", "title": "Lead", "location": ["directory": "/r/app"]]),
+        wire("session.metadata.updated", ["sessionID": "lead", "metadata": lead()]),
+        wire("permission.asked", ["id": "p1", "sessionID": "s2", "action": "bash"]),
+    ])
+    #expect(state.leadQuestions.map(\.title) == ["Ship it now?"])
+    #expect(state.leadQuestions.first?.moreQuestions == 1)
+    #expect(state.pendingCount == 2)
+    // It asks, but nothing stops it: what cannot go on comes first.
+    #expect(state.waitingSessionIDs == ["s2", "lead"])
+    #expect(state.blockedSessionIDs == ["s2"])
+
+    // Answering one leaves the other, as a new card; an answer to an older revision does not count.
+    let first = state.leadQuestions.first?.id
+    state.apply(ActivityWire.event(from: ["type": "openchamber:session-metadata", "properties": ["sessionID": "lead", "metadata": lead(answered: ["relay@5", "name@6"])]], now: t0)!)
+    #expect(state.leadQuestions.map(\.title) == ["What to call it"])
+    #expect(state.leadQuestions.first?.id != first)
+
+    // A rename says nothing about the questions; archiving the lead withdraws them.
+    state.apply(ActivityWire.event(from: wire("session.renamed", ["sessionID": "lead", "title": "Relay lead"]), now: t0)!)
+    #expect(state.leadQuestions.count == 1)
+    state.apply(ActivityWire.event(from: wire("session.archived", ["sessionID": "lead"]), now: t0)!)
+    #expect(state.leadQuestions.isEmpty)
+    state.apply(ActivityWire.event(from: ["type": "openchamber:session-archived", "properties": ["sessionID": "lead", "archivedAt": NSNull()]], now: t0)!)
+    #expect(state.leadQuestions.count == 1)
+
+    // A subagent copies its lead's metadata, questions and all.
+    state.apply(.sessionsListed([ActivityWire.session(from: ["id": "sub", "parentID": "lead", "metadata": lead()])!]))
+    #expect(state.leadQuestions.map(\.sessionID) == ["lead"])
+}
+
+@Test func aSessionThatWorksForAnotherNamesItAndRunsOnItsOwn() {
+    let child: [String: Any] = ["openchamber": ["kind": "operator-child", "parentID": "lead"]]
+    var state = state(after: [
+        wire("session.created", ["sessionID": "child", "title": "Fix", "location": ["directory": "/r/app"], "metadata": child]),
+        wire("session.execution.started", ["sessionID": "lead"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(5), ["sessionID": "child"]),
+    ])
+    #expect(state.sessions["child"]?.ownerID == "lead")
+    // Unlike a subagent's, its turn is no part of its owner's.
+    #expect(state.busySessionIDs == ["lead", "child"])
+
+    // A subagent copies that link; the session that called it is its owner.
+    #expect(ActivityWire.session(from: ["id": "sub", "parentID": "child", "metadata": child])?.ownerID == "child")
+    // A scheduled run's own metadata is no link.
+    #expect(ActivityWire.session(from: ["id": "s", "metadata": ["openchamber": ["kind": "scheduled", "parentID": "x"]]])?.ownerID == nil)
+
+    // Taken over by you, it is yours again.
+    state.apply(ActivityWire.event(from: wire("session.metadata.updated", ["sessionID": "child", "metadata": ["openchamber": [String: Any]()]]), now: t0)!)
+    #expect(state.sessions["child"]?.ownerID == nil)
+}
+
 @Test @MainActor func theCommandCenterListsWhatNeedsYouFirstAndEachSessionOnce() {
     let state = state(after: [
         wire("session.execution.started", ["sessionID": "s1"]),

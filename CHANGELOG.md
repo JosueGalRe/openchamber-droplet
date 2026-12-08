@@ -12,6 +12,8 @@
 - Asked the notch for the progress band while agents work and the attention band while one waits on you or failed, with the time worked or waited, so the row is no longer outranked by any other droplet's status row and stays up while it waits.
 - Bounded the port lookup for this Mac's server to five seconds.
 - Replaced the menu bar extra with a Command Center tile in four sizes, with the sessions that need you or run as rows, and a count beside Droppy's menu bar icon.
+- Counted a lead's open questions as waiting on you, with a card and a line over the sessions that run.
+- Showed a session an agent started for its own work under that agent's session, without a card of its own when it finishes.
 - Requires a Droppy with DroppyKit 1.35 or later.
 
 ## [1.1.0] - 2026-11-29
