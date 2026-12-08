@@ -173,9 +173,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var awayWatcher: AwayWatcher?
     private var clipboardWatcher: ClipboardWatcher?
     private var awayLog: [AwayEntry] = []
-    private var notificationEvents: AnyCancellable?
-    /// What a click on a posted notification, or on its Open button, does, by notification id.
-    private var notificationOpens: [String: () -> Void] = [:]
+    private var newsHUDs: Set<String> = []
     private let activitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
     private let lockScreenSubject = CurrentValueSubject<LockScreenStatusEntry?, Never>(nil)
 
@@ -210,7 +208,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             self.setPresenting(!self.presenting)
         }
         presenting = host.preferences.value(forKey: "presenting", default: false)
-        notificationEvents = host.notifications.events.sink { [weak self] event in self?.notificationEvent(event) }
         if !host.environment.isHarness {
             resumeAutoRuns()
             let away = AwayWatcher { [weak self] since in self?.cameBack(awaySince: since) }
@@ -243,14 +240,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         for id in announcedForms { host?.hud.dismiss(id: formHUDID(id)) }
         for id in announcedStuck { host?.hud.dismiss(id: stuckHUDID(id)) }
         for id in announcedWorkflows { host?.hud.dismiss(id: workflowHUDID(id)) }
+        for id in newsHUDs { host?.hud.dismiss(id: id) }
         for id in [Self.doneHUDID, Self.failedHUDID, Self.voiceHUDID, Self.awayHUDID, Self.clipboardHUDID, Self.undoHUDID] {
             host?.hud.dismiss(id: id)
         }
         if focusPresentation != nil { host?.notchSurface.dismissExpandedSurface(Self.focusSurfaceID) }
-        notificationEvents?.cancel()
-        notificationEvents = nil
-        notificationOpens = [:]
-        host?.notifications.withdrawAll()
         activitySubject.send(nil)
         lockScreenSubject.send(nil)
         host = nil
@@ -280,6 +274,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     var showsStuckCards: Bool {
         host?.preferences.value(forKey: "stuckCards", default: true) ?? true
+    }
+
+    var showsNewsCards: Bool {
+        host?.preferences.value(forKey: "newsCards", default: true) ?? true
     }
 
     var recapsAway: Bool {
@@ -660,14 +658,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             pullStates[status.pull.key] = status
             // A state first heard is where things stand, not news.
             guard let old, let sessionID = sessionPulls.first(where: { $0.value.contains(status.pull) })?.key else { continue }
-            let title = state.sessions[sessionID]?.title
-            let open: () -> Void = { [weak self] in self?.openSession(sessionID) }
+            let title = state.sessions[sessionID]?.title ?? status.pull.key
             if status.state == "merged", old.state != "merged" {
-                notify(id: "openchamber.pull.\(status.pull.key)", title: "#\(status.pull.number) merged", body: title,
-                       symbol: "arrow.triangle.merge", open: open)
+                announceNews("openchamber.pull.\(status.pull.key)", session: sessionID, title: title,
+                             status: "#\(status.pull.number) merged", strip: "Merged", symbol: "arrow.triangle.merge", tint: .purple)
             } else if status.checks == .failure, old.checks != .failure {
-                notify(id: "openchamber.pull.\(status.pull.key)", title: "#\(status.pull.number) checks failed", body: title,
-                       symbol: "xmark.octagon.fill", open: open)
+                announceNews("openchamber.pull.\(status.pull.key)", session: sessionID, title: title,
+                             status: "#\(status.pull.number) checks failed", strip: "Failed", symbol: "xmark", tint: .red, duration: 12)
             }
         }
     }
@@ -681,8 +678,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let name = scheduledTaskNames[projectID]?[taskID] ?? "A scheduled task"
         if let sessionID, scheduledSessions[sessionID] != name { scheduledSessions[sessionID] = name }
         guard status == "error" else { return }
-        notify(id: "openchamber.scheduled.\(taskID)", title: "\(name) failed", body: "Its scheduled run did not go through",
-               symbol: "calendar.badge.exclamationmark", open: sessionID.map { id in { [weak self] in self?.openSession(id) } })
+        announceNews("openchamber.scheduled.\(taskID)", session: sessionID, title: name,
+                     status: "Scheduled run failed", strip: "Failed", symbol: "exclamationmark", tint: .red, duration: 12)
     }
 
     private func lookUpUnknownSessions(on serverID: String) {
@@ -1739,31 +1736,32 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// A run that finished or failed: news to read, so a notification. One
-    /// you stopped or declined says nothing.
+    /// A run that finished or failed. One you stopped or declined says nothing.
     private func announceWorkflowEnd(_ run: WorkflowRun) {
         guard run.state == .completed || run.state == .failed else { return }
         let failed = run.state == .failed
-        notify(id: "openchamber.workflow.end.\(run.id)", title: failed ? "\(run.name) failed" : "\(run.name) finished",
-               body: failed ? run.error ?? Formatting.workflowTally(run) : run.resultPreview.map { Formatting.tail($0, limit: 160) } ?? Formatting.workflowTally(run),
-               symbol: failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-               open: run.parentSessionID.map { id in { [weak self] in self?.openSession(id) } })
+        announceNews("openchamber.workflow.end.\(run.id)", session: run.parentSessionID, title: run.name,
+                     status: failed ? "Workflow failed" : "Workflow finished", strip: failed ? "Failed" : "Done",
+                     detail: failed ? run.error ?? Formatting.workflowTally(run) : run.resultPreview.map { Formatting.tail($0, limit: 160) } ?? Formatting.workflowTally(run),
+                     symbol: failed ? "exclamationmark" : "checkmark", tint: failed ? .red : .green, duration: failed ? 12 : 5)
     }
 
     /// A session moved on when its account or model ran out.
     private func announceFailover(_ failover: LimitFailover, on serverID: String) {
         let title = state.sessions[failover.sessionID]?.title ?? "A session"
-        let body: String
+        let status, detail: String
         switch failover.change {
         case let .account(from, to):
-            body = "\(from.map { "\($0) ran out" } ?? "Its account ran out"); now on \(to)"
+            status = "Switched account"
+            detail = "\(from.map { "\($0) ran out" } ?? "Its account ran out"); now on \(to)"
         case let .model(from, toProvider, to):
             let models = serverStates[serverID]?.models
             let fromName = models?["\(failover.providerID)/\(from)"]?.name ?? from
-            body = "\(fromName) ran out; now on \(models?["\(toProvider)/\(to)"]?.name ?? to)"
+            status = "Switched model"
+            detail = "\(fromName) ran out; now on \(models?["\(toProvider)/\(to)"]?.name ?? to)"
         }
-        notify(id: "openchamber.failover.\(failover.sessionID)", title: "\(title) switched", body: body,
-               symbol: "arrow.triangle.swap", open: { [weak self] in self?.openSession(failover.sessionID) })
+        announceNews("openchamber.failover.\(failover.sessionID)", session: failover.sessionID, title: title,
+                     status: status, strip: "Switched", detail: detail, symbol: "arrow.triangle.swap", tint: .blue)
     }
 
     // MARK: Usage
@@ -1802,10 +1800,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// One notification per window and threshold until that window resets:
-    /// a message to read, so it waits in Droppy's banner stack, not on the notch.
+    /// One notice per window and threshold until that window resets.
     private func warnAboutUsage() {
-        guard warnsAboutUsage else { return }
+        guard warnsAboutUsage, let host else { return }
         for provider in usage {
             for window in provider.windows {
                 guard let used = window.usedPercent,
@@ -1813,37 +1810,40 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 let key = "\(provider.id).\(window.id).\(Int(threshold)).\(window.resetAt?.timeIntervalSince1970 ?? 0)"
                 guard usageWarnings.insert(key).inserted else { continue }
                 let name = "\(provider.name) \(Formatting.windowLabel(window, in: provider))"
-                notify(id: "openchamber.usage.\(key)", thread: "openchamber.usage", title: "\(name) at \(Int(used))%",
-                       body: Formatting.resetText(window.resetAt, now: Date()), symbol: "gauge.with.dots.needle.67percent",
-                       open: { [weak self] in self?.select(.usage); _ = self?.host?.shelf.open(revealing: Self.widgetID) })
+                newsHUDs.insert("openchamber.usage")
+                _ = host.hud.present(DropletHUDRequest(id: "openchamber.usage", duration: 4, accessibilityLabel: "\(name) at \(Int(used))%") {
+                    UsageStrip(provider: provider.provider, percent: used, label: name)
+                })
             }
         }
     }
 
-    // MARK: Notifications
+    // MARK: News
 
-    /// Posts a message to read into Droppy's banner stack. `open` runs when
-    /// the row or its Open button is clicked.
-    private func notify(id: String, thread: String? = nil, title: String, body: String?, symbol: String, open: (() -> Void)? = nil) {
-        guard let host else { return }
-        let posted = host.notifications.post(DropletNotification(
-            id: id, threadID: thread, title: title, body: body, systemImage: symbol,
-            actions: open == nil ? [] : [DropletNotificationAction(id: "open", title: "Open")]
-        ))
-        if posted, let open { notificationOpens[id] = open }
-    }
-
-    private func notificationEvent(_ event: DropletNotificationEvent) {
-        switch event {
-        case let .opened(id), let .action(id, _):
-            notificationOpens.removeValue(forKey: id)?()
-        case let .dismissed(id):
-            notificationOpens[id] = nil
-        case .shown:
-            break
-        @unknown default:
-            break
-        }
+    /// Something that happened outside a turn and asks for nothing: a card
+    /// like a finished turn's, gone by itself. `strip` is the state in a word,
+    /// short enough to stay clear of the camera.
+    private func announceNews(
+        _ id: String, session sessionID: String?, title: String, status: String, strip: String, detail: String? = nil,
+        symbol: String, tint: Color, duration: TimeInterval = 5
+    ) {
+        guard showsNewsCards, !openChamberIsInFront, let host else { return }
+        newsHUDs.insert(id)
+        let session = sessionID.flatMap { state.sessions[$0] }
+        let meta = [session?.project, sessionID.flatMap(serverLabel(forSession:))].compactMap { $0 }.joined(separator: " · ")
+        var open: (@MainActor () -> Void)?
+        if let sessionID { open = { [weak self] in self?.openSession(sessionID) } }
+        _ = host.hud.present(DropletHUDRequest(
+            id: id, duration: duration,
+            accessibilityLabel: "\(title): \(status)", isExpanded: true, expandedContentHeight: detail == nil ? 36 : 72
+        ) {
+            NoticeStrip(motion: .still, symbol: symbol, label: strip, tint: tint)
+        } expanded: { [weak self] in
+            NoticeCard(
+                provider: session?.providerID ?? "", symbol: symbol, tint: tint, title: title, status: status,
+                meta: meta, detail: detail, style: .text, hidesDetail: self?.presenting ?? false, onOpen: open
+            )
+        })
     }
 
     // MARK: Formatting

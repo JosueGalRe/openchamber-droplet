@@ -2021,7 +2021,8 @@ struct NoticeCard: View {
     var actions: [NoticeAction] = []
     /// Set when the turn can be undone: a ↺ beside the ↗.
     var onUndo: (@MainActor () -> Void)? = nil
-    let onOpen: @MainActor () -> Void
+    /// Nil when there is no session to open.
+    let onOpen: (@MainActor () -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
@@ -2057,12 +2058,14 @@ struct NoticeCard: View {
                     .help("Undo this turn")
                     .accessibilityLabel("Undo this turn")
                 }
-                Button(action: onOpen) {
-                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                if let onOpen {
+                    Button(action: onOpen) {
+                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                    }
+                    .buttonStyle(DroppyCircleButtonStyle(size: 20))
+                    .help("Open in OpenChamber")
+                    .accessibilityLabel("Open in OpenChamber")
                 }
-                .buttonStyle(DroppyCircleButtonStyle(size: 20))
-                .help("Open in OpenChamber")
-                .accessibilityLabel("Open in OpenChamber")
             }
             if hidesDetail, detail != nil {
                 HiddenWhilePresenting()
@@ -2258,6 +2261,25 @@ struct NoticeActions: View {
     }
 }
 
+struct UsageStrip: View {
+    let provider: String
+    let percent: Double
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ProviderIcon(provider: provider, name: label, size: DroppyLiveActivityMetrics.iconSize + 2)
+            Spacer(minLength: 0)
+            Text(verbatim: "\(Int(percent))%")
+                .font(.system(size: DroppyLiveActivityMetrics.labelFontSize, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(Formatting.usageColor(percent))
+                .accessibilityLabel(label)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 // MARK: - Menu bar
 
 struct MenuBarSummary: View {
@@ -2369,6 +2391,11 @@ struct OpenchamberSettings: View {
                         title: "A session looks stuck",
                         subtitle: "Five minutes without a sound, one command running ten, or the same call failing three times. Stop it from the card, or let it be.",
                         isOn: preference("stuckCards", value: droplet.showsStuckCards)
+                    )
+                    DropletToggleRow(
+                        title: "There is other news",
+                        subtitle: "A pull request merges or its checks fail, a workflow ends, a scheduled run fails, or a session switches account or model. Not while OpenChamber is in front.",
+                        isOn: preference("newsCards", value: droplet.showsNewsCards)
                     )
                 }
             }

@@ -3,13 +3,12 @@
 ## [Unreleased]
 
 - Opened sessions in OpenChamber Desktop even when a development build of OpenChamber had taken over its openchamber:// links.
-- Added workflow runs: a card to approve or decline one that waits on you, a line with its phase and agents while it runs, and a notification when it finishes or fails.
-- Added a notification when a session moves to another account or model because one ran out.
+- Added workflow runs: a card to approve or decline one that waits on you, a line with its phase and agents while it runs, and a card when it finishes or fails.
+- Added a card when a session moves to another account or model because one ran out.
 - Said on a permission's card why OpenChamber's auto-approval held it.
-- Marked sessions a scheduled task started, and notified when a scheduled run fails.
-- Showed the pull requests linked to a session with where their checks stand, and notified when one merges or its checks fail.
+- Marked sessions a scheduled task started, with a card when a scheduled run fails.
+- Showed the pull requests linked to a session with where their checks stand, with a card when one merges or its checks fail.
 - Added a + to the header that starts a session by voice in a recent project.
-- Moved usage warnings at 80% and 95% to Droppy's notifications.
 - Asked the notch for the progress band while agents work and the attention band while one waits on you or failed, with the time worked or waited, so the row is no longer outranked by any other droplet's status row and stays up while it waits.
 - Bounded the port lookup for this Mac's server to five seconds.
 - Requires a Droppy with DroppyKit 1.30 or later.
