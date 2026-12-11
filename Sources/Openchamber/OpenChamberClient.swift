@@ -175,7 +175,12 @@ enum DesktopServers {
 
     static func load(from file: URL = settingsFile) -> [ChamberServer] {
         guard let data = try? Data(contentsOf: file) else { return [] }
-        return parse(data)
+        let nodes = file.deletingLastPathComponent().appending(path: "nodes")
+        return parse(
+            data,
+            machines: try? Data(contentsOf: nodes.appending(path: "nodes.json")),
+            credentials: try? Data(contentsOf: nodes.appending(path: "credentials.json"))
+        )
     }
 
     /// The TCP ports a process listens on, from `lsof`. Desktop writes its
@@ -222,9 +227,9 @@ enum DesktopServers {
         }
     }
 
-    /// The file also holds the UI password and other settings: only the
+    /// The files also hold the UI password and other settings: only the
     /// fields a server needs leave this function.
-    static func parse(_ data: Data) -> [ChamberServer] {
+    static func parse(_ data: Data, machines: Data? = nil, credentials: Data? = nil) -> [ChamberServer] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         var servers: [ChamberServer] = []
 
@@ -243,7 +248,7 @@ enum DesktopServers {
             ))
         }
 
-        for host in root["desktopHosts"] as? [[String: Any]] ?? [] {
+        for host in hosts(machines: machines, credentials: credentials) ?? root["desktopHosts"] as? [[String: Any]] ?? [] {
             guard let id = host["id"] as? String,
                   let token = host["clientToken"] as? String, !token.isEmpty else { continue }
             var direct: [URL] = []
@@ -264,6 +269,31 @@ enum DesktopServers {
             ))
         }
         return servers
+    }
+
+    /// Desktop's remote hosts since 2.9, which moved them to `nodes/nodes.json`
+    /// (a record per machine, with the ways a window reaches it) and their
+    /// tokens to `nodes/credentials.json`. It never writes `desktopHosts`
+    /// again, so the ids left there go stale and Desktop opens no link that
+    /// names one. Nil before 2.9.
+    private static func hosts(machines: Data?, credentials: Data?) -> [[String: Any]]? {
+        func object(_ data: Data?) -> [String: Any]? {
+            data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        guard let nodes = object(machines)?["nodes"] as? [[String: Any]] else { return nil }
+        let secrets = object(credentials) ?? [:]
+        return nodes.compactMap { node in
+            // One way in per machine, or it would be two servers with the same
+            // sessions; an SSH one answers only while Desktop holds its tunnel.
+            let windows = node["windows"] as? [[String: Any]] ?? []
+            guard let nodeID = node["id"] as? String,
+                  var host = windows.first(where: { $0["ssh"] == nil }) ?? windows.first,
+                  let hostID = host["hostId"] as? String else { return nil }
+            host["id"] = hostID
+            host["label"] = node["name"]
+            let mine = ((secrets[nodeID] as? [String: Any])?["windows"] as? [String: Any])?[hostID] as? [String: Any]
+            return host.merging(mine ?? [:]) { _, secret in secret }
+        }
     }
 
     /// The password Desktop's own server asks browsers and phones for.
@@ -453,20 +483,28 @@ actor OpenChamberClient {
 
     // MARK: Activity
 
+    /// Leaves out what a server that is a hub (OpenChamber 2.9's Machines)
+    /// merges in from its machines, which have feeds of their own here.
+    private static let ownOnly = URLQueryItem(name: "origin", value: "own")
+
+    /// A hub shows a machine's folders as `/nodes/<machine>/<path>`.
+    private static func isOnMachine(_ directory: String) -> Bool { directory.hasPrefix("/nodes/") }
+
     func seed() async throws -> ActivityEvent {
-        guard let body = try await json("GET", "api/sessions/status") as? [String: Any] else { throw OpenChamberError.invalidResponse }
+        guard let body = try await json("GET", "api/sessions/status", query: [Self.ownOnly]) as? [String: Any] else { throw OpenChamberError.invalidResponse }
         return ActivityWire.seed(from: body, now: Date())
     }
 
     /// The most recent sessions across every project, for titles and parents.
     func recentSessions(limit: Int = 100) async throws -> [SessionInfo] {
-        let body = try await json("GET", "api/session", query: [URLQueryItem(name: "limit", value: String(limit))]) as? [String: Any]
+        let body = try await json("GET", "api/session", query: [URLQueryItem(name: "limit", value: String(limit)), Self.ownOnly]) as? [String: Any]
         return (body?["data"] as? [[String: Any]] ?? []).compactMap(ActivityWire.session(from:))
     }
 
     func session(id: String) async throws -> SessionInfo? {
         let body = try await json("GET", "api/session/\(id.urlPathEncoded)") as? [String: Any]
-        return (body?["data"] as? [String: Any]).flatMap(ActivityWire.session(from:))
+        guard let info = (body?["data"] as? [String: Any]).flatMap(ActivityWire.session(from:)) else { return nil }
+        return Self.isOnMachine(info.directory) ? nil : info
     }
 
     /// The catalog's models (`Opus 5.5` and its window), keyed `provider/model`
@@ -823,7 +861,8 @@ actor OpenChamberClient {
             return .ready(replayReset: object["replayReset"] as? Bool ?? false)
         case "event":
             let eventID = object["eventId"] as? String
-            let event = (object["payload"] as? [String: Any]).flatMap { ActivityWire.event(from: $0, now: Date()) }
+            let payload = isOnMachine(object["directory"] as? String ?? "") ? nil : object["payload"] as? [String: Any]
+            let event = payload.flatMap { ActivityWire.event(from: $0, now: Date()) }
             guard event != nil || eventID != nil else { return nil }
             return .event(event, eventID: eventID)
         default:

@@ -143,6 +143,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var feeds: [String: Task<Void, Never>] = [:]
     private var usageRefreshes: [String: Task<Void, Never>] = [:]
     private var ticker: AnyCancellable?
+    private var serverPoll: AnyCancellable?
     private var sessionLookups: Set<String> = []
     private var announcedPermissions: Set<String> = []
     /// The held reason each permission card was drawn with.
@@ -191,6 +192,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             loadSample()
         } else {
             reloadServers()
+            serverPoll = Timer.publish(every: 30, tolerance: 10, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.followDesktop() }
         }
         host.shortcuts.register(id: "approve-oldest", title: "Allow the oldest OpenChamber request once", defaultShortcut: nil) { [weak self] in
             guard let self, let oldest = self.state.permissions.first else { return }
@@ -226,6 +228,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         // runs cover a crash.
         for run in autoRuns.values { endAutoRun(run) }
         stopFeeds()
+        serverPoll?.cancel()
+        serverPoll = nil
         ticker?.cancel()
         ticker = nil
         for id in ["approve-oldest", "open-waiting", "voice-reply", "presenting"] { host?.shortcuts.unregister(id: id) }
@@ -350,6 +354,15 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             feeds[server.id] = Task { [weak self] in await self?.runFeed(server) }
         }
         host?.log.info("watching \(servers.count) OpenChamber server\(servers.count == 1 ? "" : "s")")
+    }
+
+    /// Reloads once Desktop's list of hosts changes: a link that names a host
+    /// removed or added again there opens nothing. This Mac is left out, since
+    /// a development build keeps rewriting its port and the feed finds it anyway.
+    private func followDesktop() {
+        let fresh = DesktopServers.load()
+        guard !fresh.isEmpty, fresh.filter({ !$0.isLocal }) != servers.filter({ !$0.isLocal }) else { return }
+        reloadServers()
     }
 
     private func stopFeeds() {
@@ -553,6 +566,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     private func apply(_ event: ActivityEvent, from serverID: String) {
         guard var server = serverStates[serverID] else { return }
+        let others = serverStates.filter { $0.key != serverID }
+        // A hub's word on a machine's session, which the machine's own feed brings too.
+        if let id = event.sessionID, server.activity.sessions[id] == nil,
+           others.values.contains(where: { $0.activity.sessions[id] != nil }) { return }
         let now = Date()
         if let id = event.sessionID { lastHeard[id] = now }
         // Nothing could be heard before the feed connected: a turn already
@@ -616,6 +633,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
         server.activity.apply(event)
         serverStates[serverID] = server
+        for (id, other) in others where !other.activity.unknownSessionIDs.isEmpty {
+            serverStates[id]?.activity.yield(to: server.activity)
+        }
         lookUpUnknownSessions(on: serverID)
         if wasBusy, server.activity.busySessionIDs.isEmpty {
             // A turn just ended: usage moved, and this is the moment it is worth asking.
@@ -705,8 +725,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     private func lookUpUnknownSessions(on serverID: String) {
         guard let client = clients[serverID], let unknown = serverStates[serverID]?.activity.unknownSessionIDs else { return }
-        for id in unknown.subtracting(sessionLookups) {
-            sessionLookups.insert(id)
+        for id in unknown where sessionLookups.insert("\(serverID) \(id)").inserted {
             Task {
                 if let info = try? await client.session(id: id) { apply(.sessionsListed([info]), from: serverID) }
             }

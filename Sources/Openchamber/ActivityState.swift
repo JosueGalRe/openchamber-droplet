@@ -455,6 +455,13 @@ struct ActivityState: Equatable, Sendable {
         return result
     }
 
+    /// Drops what this server only overheard of sessions another one lists: a
+    /// hub relays when its machines' turns start and end, and nothing in those
+    /// events says whose they are.
+    mutating func yield(to owner: ActivityState) {
+        for id in unknownSessionIDs where owner.sessions[id] != nil { apply(.sessionDeleted(id)) }
+    }
+
     /// Runs waiting for you to approve them, oldest name first.
     var workflowsAwaitingApproval: [WorkflowRun] {
         workflows.values.filter { $0.state == .awaitingApproval }.sorted { $0.name < $1.name }

@@ -148,7 +148,7 @@ settings, where **Copy example** puts a ready command on the clipboard.
 
 There is nothing to pair. The droplet reads the servers
 [OpenChamber Desktop](https://github.com/openchamber/openchamber) is already set up for in
-`~/.config/openchamber/settings.json`: this Mac's own server and every remote host, with the
+`~/.config/openchamber`: this Mac's own server and every remote host, with the
 client tokens Desktop already holds. It talks to each one directly, or through OpenChamber's
 end-to-end encrypted relay when no direct address answers.
 

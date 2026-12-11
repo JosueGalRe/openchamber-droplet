@@ -14,6 +14,8 @@
 - Replaced the menu bar extra with a Command Center tile in four sizes, with the sessions that need you or run as rows, and a count beside Droppy's menu bar icon.
 - Counted a lead's open questions as waiting on you, with a card and a line over the sessions that run.
 - Showed a session an agent started for its own work under that agent's session, without a card of its own when it finishes.
+- Read the machines OpenChamber Desktop 2.9 connects to from where it now keeps them, and followed that list as it changes, so a remote session's link opens again after its host is added anew.
+- Told a machine's sessions from this Mac's own when this Mac is an OpenChamber hub, so each opens in its own window.
 - Requires a Droppy with DroppyKit 1.35 or later.
 
 ## [1.1.0] - 2026-11-29

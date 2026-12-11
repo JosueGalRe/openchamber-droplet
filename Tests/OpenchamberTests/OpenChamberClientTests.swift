@@ -45,6 +45,49 @@ private var relay: [String: Any] { [
     #expect(DesktopServers.parse(try JSONSerialization.data(withJSONObject: ["desktopLocalPort": 53323])).isEmpty)
 }
 
+@Test func machinesReplaceTheHostsLeftInTheSettings() throws {
+    let settings = try JSONSerialization.data(withJSONObject: [
+        "desktopHosts": [["id": "stale", "label": "devbox", "url": "http://127.0.0.1:4097", "clientToken": "oc_client_stale"]],
+    ])
+    let machines = try JSONSerialization.data(withJSONObject: ["version": 1, "nodes": [
+        ["id": "n1", "name": "devbox", "windows": [
+            ["hostId": "ssh-1", "url": "http://127.0.0.1:4097/", "ssh": ["nickname": "devbox"]],
+            ["hostId": "h1", "url": "http://192.168.1.30:4097/", "apiUrl": "http://192.168.1.30:4097/", "relay": relay],
+        ]],
+        ["id": "n2", "name": "Never opened in a window"],
+    ]])
+    let credentials = try JSONSerialization.data(withJSONObject: [
+        "n1": ["token": "oc_client_hub", "windows": ["h1": ["clientToken": "oc_client_window", "requestHeaders": ["X-Proxy": "1"]]]],
+    ])
+
+    let servers = DesktopServers.parse(settings, machines: machines, credentials: credentials)
+    #expect(servers.map(\.id) == ["h1"])
+    #expect(servers.first?.label == "devbox")
+    #expect(servers.first?.token == "oc_client_window")
+    #expect(servers.first?.headers == ["X-Proxy": "1"])
+    #expect(servers.first?.directURLs.map(\.absoluteString) == ["http://192.168.1.30:4097/"])
+    #expect(servers.first?.relay?.serverID == "server-id")
+    #expect(DesktopServers.parse(settings).map(\.id) == ["stale"])
+}
+
+@Test func aHubsMachinesSpeakForTheirOwnSessions() {
+    guard case let .event(relayed, cursor) = OpenChamberClient.frame(from: #"{"type":"event","eventId":"7","directory":"/nodes/f3b1/home/me","payload":{"type":"session.execution.started","data":{"sessionID":"w1"}}}"#) else {
+        Issue.record("expected an event frame")
+        return
+    }
+    #expect(relayed == nil)
+    #expect(cursor == "7")
+
+    // An event that names no folder gets through, so the hub gives way to the server that lists the session.
+    var hub = ActivityState()
+    hub.apply(.executionStarted(sessionID: "w1", at: Date()))
+    hub.apply(.executionStarted(sessionID: "s1", at: Date()))
+    var machine = ActivityState()
+    machine.apply(.sessionChanged(SessionChange(sessionID: "w1", title: "Work", directory: "/home/me")))
+    hub.yield(to: machine)
+    #expect(Array(hub.activity.keys) == ["s1"])
+}
+
 @Test func unreadableSettingsMeanNoServers() {
     #expect(DesktopServers.parse(Data("not json".utf8)).isEmpty)
     #expect(DesktopServers.load(from: URL(fileURLWithPath: "/nonexistent/settings.json")).isEmpty)
