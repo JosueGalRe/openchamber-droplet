@@ -638,12 +638,13 @@ actor OpenChamberClient {
     func setAutoAccept(sessionID: String, mode: String, directory: String?) async throws {
         let result = try await json("PUT", "api/permission-auto-accept/sessions/\(sessionID.urlPathEncoded)",
                                     body: ["mode": mode, "directory": directory ?? ""])
-        // A policy can override the requested mode even on a successful PUT.
-        guard try Self.permissionMode(in: result, sessionID: sessionID) == mode else { throw OpenChamberError.invalidResponse }
+        _ = try Self.permissionMode(in: result, sessionID: sessionID, expecting: mode)
     }
 
-    static func permissionMode(in response: Any?, sessionID: String) throws -> String? {
+    static func permissionMode(in response: Any?, sessionID: String, expecting requested: String? = nil) throws -> String? {
         guard let modes = (response as? [String: Any])?["modes"] as? [String: String] else { throw OpenChamberError.invalidResponse }
+        // A policy can override the requested mode even on a successful PUT.
+        if let requested, modes[sessionID] != requested { throw OpenChamberError.invalidResponse }
         guard let mode = modes[sessionID] else { return nil }
         guard ["ask", "safety", "auto"].contains(mode) else { throw OpenChamberError.invalidResponse }
         return mode

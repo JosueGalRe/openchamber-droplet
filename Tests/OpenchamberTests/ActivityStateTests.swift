@@ -352,6 +352,17 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.sessions["child"]?.ownerID == nil)
 }
 
+@Test @MainActor func quickRepliesFollowTheResultWithoutOverwritingCustomSlots() {
+    let defaults = OpenchamberDroplet.defaultQuickReplies
+    let changed = TurnDiff(files: 1)
+    #expect(OpenchamberDroplet.replies(defaults, failed: false, diff: changed).contains("Commit it"))
+    #expect(!OpenchamberDroplet.replies(defaults, failed: false, diff: TurnDiff()).contains("Commit it"))
+    #expect(!OpenchamberDroplet.replies(defaults, failed: false, diff: nil).contains("Commit it"))
+    #expect(OpenchamberDroplet.replies(defaults, failed: true, diff: changed).first == "Retry")
+    #expect(OpenchamberDroplet.replies(["Commit it", " Verify logs ", ""], failed: true, diff: nil) == ["Retry", "Verify logs"])
+    #expect(OpenchamberDroplet.replies(["", "  ", ""], failed: true, diff: nil).isEmpty)
+}
+
 @Test func recentResultsAreTheLastVisibleTurnOfEachSessionInTimeOrder() {
     var state = ActivityState()
     state.apply(.sessionsListed([
@@ -372,6 +383,23 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.recentSessionIDs.isEmpty)
 }
 
+@Test func aNewPromptOrReconnectRetiresThePreviousResultEvenWithoutAStartEvent() {
+    var state = ActivityState()
+    state.apply(.promptDelivered(sessionID: "s1", messageID: "old", text: "Old prompt"))
+    state.apply(.textEnded(sessionID: "s1", text: "Old result"))
+    state.apply(.executionEnded(sessionID: "s1", outcome: .succeeded, at: t0))
+    var reconnected = state
+    reconnected.apply(.seeded(busy: ["s1": t0], permissions: [], forms: [], pages: []))
+    #expect(reconnected.activity["s1"]?.lastText == nil)
+    #expect(reconnected.activity["s1"]?.promptID == nil)
+    state.apply(.promptDelivered(sessionID: "s1", messageID: "new", text: "New prompt"))
+    #expect(state.activity["s1"]?.endedAt == nil)
+    state.apply(.executionStarted(sessionID: "s1", at: t0))
+    state.recover(RecoveredTurn(promptID: "old", prompt: "Old prompt", calls: [], lastText: "Old result"), sessionID: "s1")
+    #expect(state.activity["s1"]?.lastText == nil)
+    #expect(state.activity["s1"]?.promptID == "new")
+}
+
 @Test func theInboxKeepsEveryRequestButCountsEachSessionOnlyOnce() {
     var mac = ActivityState()
     mac.apply(.executionStarted(sessionID: "waiting", at: t0))
@@ -389,6 +417,9 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     merged.apply(.permissionSettled(sessionID: "waiting", requestID: "p"))
     #expect(merged.requests.first { $0.id == selected.id } == selected)
     #expect(merged.waitingSessionIDs == ["waiting", "remote"])
+    merged.apply(.workflowChanged(WorkflowRun(id: "run", name: "Review", state: .running, phases: [])))
+    #expect(merged.phase(at: t0) == .waiting(count: 2))
+    #expect(merged.runningWorkflows.map(\.id) == ["run"])
 }
 
 @Test func failuresAndStallsComeBeforeHealthySessions() {

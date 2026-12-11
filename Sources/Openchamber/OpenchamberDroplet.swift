@@ -88,6 +88,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var days: [String: TodayStats] = [:]
     /// What each session's last finished turn changed, once asked.
     @Published private(set) var turnDiffs: [String: TurnDiff] = [:]
+    private var resultHUDs: [String: String] = [:]
     /// The session the full-shelf view shows.
     @Published private(set) var focusedSessionID: String?
     /// Sessions that look stuck, and how; minutes change once a minute.
@@ -255,6 +256,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         for id in [Self.doneHUDID, Self.failedHUDID, Self.voiceHUDID, Self.awayHUDID, Self.clipboardHUDID, Self.undoHUDID] {
             host?.hud.dismiss(id: id)
         }
+        resultHUDs = [:]
         if focusPresentation != nil { host?.notchSurface.dismissExpandedSurface(Self.focusSurfaceID) }
         activitySubject.send(nil)
         lockScreenSubject.send(nil)
@@ -311,11 +313,19 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     static let defaultQuickReplies = ["Commit it", "Run the tests", "Continue"]
 
-    /// The one-click answers on a finished turn's card, empty ones left out.
-    var quickReplies: [String] {
-        (host?.preferences.value(forKey: "quickReplies", default: Self.defaultQuickReplies) ?? Self.defaultQuickReplies)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    func quickReplies(for id: String) -> [String] {
+        let stored = host?.preferences.value(forKey: "quickReplies", default: Self.defaultQuickReplies) ?? Self.defaultQuickReplies
+        return Self.replies(stored, failed: state.activity[id]?.failedAt != nil, diff: turnDiffs[id])
+    }
+
+    /// Older settings save all three slots even when only one was edited.
+    static func replies(_ stored: [String], failed: Bool, diff: TurnDiff?) -> [String] {
+        let automatic = failed ? ["Retry", "Diagnose this", ""]
+            : diff?.isEmpty == false ? defaultQuickReplies : ["Summarize", "Next steps?", "Continue"]
+        return stored.prefix(3).enumerated().compactMap { index, raw in
+            let value = raw == defaultQuickReplies[index] ? automatic[index] : raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }
     }
 
     func setPresenting(_ on: Bool) {
@@ -570,6 +580,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private func setConnection(_ connection: Connection, for serverID: String) {
         guard serverStates[serverID]?.connection != connection else { return }
         serverStates[serverID]?.connection = connection
+        if connection == .live {
+            for run in autoRuns.values where run.serverID == serverID && run.until <= Date() { endAutoRun(run) }
+        }
     }
 
     private func apply(_ event: ActivityEvent, from serverID: String) {
@@ -609,9 +622,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         case let .textStarted(id), let .textEnded(id, _), let .executionEnded(id, _, _, _):
             // The block these words belonged to is over; the event says the rest.
             pendingText[serverID]?[id] = nil
-        case let .executionStarted(id, _):
-            // Last turn's diff does not describe this one.
-            if turnDiffs[id] != nil { turnDiffs[id] = nil }
         default:
             break
         }
@@ -835,6 +845,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return servers.first { $0.id == serverID }?.label
     }
 
+    func workflowServer(_ run: WorkflowRun) -> ChamberServer? {
+        servers.first { serverStates[$0.id]?.activity.workflows[run.id]?.state == .awaitingApproval }
+    }
+
     // MARK: Actions
 
     enum Action: Hashable {
@@ -1036,19 +1050,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// Rolls the last turn back after asking: its file changes, and its
     /// messages hidden. Reversible until the session's next message.
     func undoTurn(_ id: String) {
-        guard let prompt = state.activity[id]?.promptID, let session = state.sessions[id],
+        guard let prompt = state.activity[id]?.promptID, let diff = turnDiffs[id], let session = state.sessions[id],
               let serverID = serverID(forSession: id), let client = clients[serverID] else { return }
-        let diff = turnDiffs[id]
-        let names = diff?.names ?? []
+        let names = diff.names
         let files = names.isEmpty ? "the files it changed"
             : names.count <= 3 ? Formatting.list(names) : Formatting.list(Array(names.prefix(2)) + ["\(names.count - 2) more"])
-        let lines = diff.map { " +\($0.additions) −\($0.deletions) goes away." } ?? ""
+        let lines = " +\(diff.additions) −\(diff.deletions) goes away."
         guard DropletConfirmationDialog.present(
             title: "Undo this turn?",
             message: "Puts \(files) back as they were before “\(session.title)” ran, and hides the turn's messages.\(lines) You can bring it back until the session gets its next message.",
             confirmTitle: "Undo",
             symbol: "arrow.uturn.backward"
-        ) else { return }
+        ), state.activity[id]?.promptID == prompt, turnDiffs[id] != nil else { return }
         host?.hud.dismiss(id: Self.doneHUDID)
         Task { [weak self] in
             do {
@@ -1107,10 +1120,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             try await client.reply(to: permission, decision: "once")
             try Task.checkCancellation()
             apply(.permissionSettled(sessionID: id, requestID: permission.id), from: serverID)
-            guard autoRuns[id] == nil else { return }
+            // A session already on auto has no temporary override to roll back.
+            guard previous != "auto", autoRuns[id] == nil else { return }
             // Persist before the PUT: a lost response need not mean the write failed.
             let run = AutoRun(sessionID: id, serverID: serverID, directory: directory,
-                              until: Date().addingTimeInterval(Self.autoRunLength), restore: previous == "safety" ? "safety" : "ask")
+                              until: Date().addingTimeInterval(Self.autoRunLength), restore: previous ?? "ask")
             autoRuns[id] = run
             saveAutoRuns()
             do {
@@ -1494,6 +1508,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private func publish(now: Date = Date()) {
         let merged = ActivityState.merged(servers.compactMap { serverStates[$0.id]?.activity })
         if merged != state {
+            // Invalidate actions even when only a reconnect snapshot revealed the next turn.
+            for (hud, id) in resultHUDs where merged.activity[id]?.endedAt != state.activity[id]?.endedAt {
+                host?.hud.dismiss(id: hud)
+                resultHUDs[hud] = nil
+            }
+            for id in turnDiffs.keys where merged.activity[id]?.finishedAt != state.activity[id]?.finishedAt {
+                turnDiffs[id] = nil
+            }
             let ids = Set(merged.requests.map(\.id))
             requestSince = requestSince.filter { ids.contains($0.key) }
             for id in ids where requestSince[id] == nil { requestSince[id] = now }
@@ -1625,10 +1647,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if awayWatcher?.awaySince != nil, recapsAway, session.ownerID == nil {
             noteWhileAway(id, title: session.title, failed: outcome == .failed, text: outcome == .failed ? error : last, directory: session.directory)
         }
-        let replies = Array(quickReplies.prefix(3))
-
         if outcome == .failed {
             guard showsCard, showsFailureCards else { return }
+            let replies = quickReplies(for: id)
+            resultHUDs[Self.failedHUDID] = id
             _ = host.hud.present(DropletHUDRequest(
                 id: Self.failedHUDID, duration: 12, priority: .high,
                 accessibilityLabel: "\(session.title) failed", isExpanded: true, expandedContentHeight: replies.isEmpty ? 72 : 108
@@ -1671,11 +1693,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 if let index = awayLog.lastIndex(where: { $0.sessionID == id }) { awayLog[index].diff = diff }
             }
             guard carded else { return }
+            let replies = quickReplies(for: id)
             let changed: TurnDiff? = diff?.isEmpty == false ? diff : nil
             let undoable = changed != nil && prompt != nil
             let height: CGFloat = (last == nil ? 36 : 72) + (replies.isEmpty ? 0 : 36)
             let status = ["Done", turn.map { "in \(Formatting.elapsed($0))" }].compactMap { $0 }.joined(separator: " ")
             let meta = ((others > 0 ? ["+\(others) more"] : []) + place).joined(separator: " · ")
+            resultHUDs[Self.doneHUDID] = id
             _ = host.hud.present(DropletHUDRequest(
                 id: Self.doneHUDID, duration: replies.isEmpty ? 5 : 10,
                 accessibilityLabel: "\(session.title) is done", isExpanded: true, expandedContentHeight: height
@@ -1791,7 +1815,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         for run in waiting where !announcedWorkflows.contains(run.id) {
             announcedWorkflows.insert(run.id)
             let session = run.parentSessionID.flatMap { state.sessions[$0] }
-            let meta = [session?.project, run.parentSessionID.flatMap(serverLabel(forSession:))].compactMap { $0 }.joined(separator: " · ")
+            let meta = [session?.project, workflowServer(run)?.label].compactMap { $0 }.joined(separator: " · ")
+            var open: (@MainActor () -> Void)?
+            if let id = run.parentSessionID { open = { [weak self] in self?.openSession(id) } }
             _ = host.hud.present(DropletHUDRequest(
                 id: workflowHUDID(run.id), duration: nil,
                 accessibilityLabel: "Workflow \(run.name) waits for your approval", isExpanded: true, expandedContentHeight: 104
@@ -1807,15 +1833,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                         NoticeAction(title: "Approve", role: .accent) { self?.decide(run, approve: true) },
                         NoticeAction(title: "Decline", role: .quiet) { self?.decide(run, approve: false) },
                     ],
-                    onOpen: { if let id = run.parentSessionID { self?.openSession(id) } }
+                    onOpen: open
                 ) }
             })
         }
     }
 
     func decide(_ run: WorkflowRun, approve: Bool) {
-        let serverID = servers.first { serverStates[$0.id]?.activity.workflows[run.id]?.state == .awaitingApproval }?.id
-        perform(.workflow(run.id), on: serverID) { client, _ in
+        perform(.workflow(run.id), on: workflowServer(run)?.id) { client, _ in
             try await client.workflow(run.id, approve ? "approve" : "decline")
         }
     }

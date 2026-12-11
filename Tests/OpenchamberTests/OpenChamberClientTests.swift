@@ -7,6 +7,12 @@ import Testing
     #expect(try OpenChamberClient.permissionMode(in: response, sessionID: "a") == "ask")
     #expect(try OpenChamberClient.permissionMode(in: response, sessionID: "c") == nil)
     #expect(throws: OpenChamberError.invalidResponse) {
+        try OpenChamberClient.permissionMode(in: response, sessionID: "b", expecting: "ask")
+    }
+    #expect(throws: OpenChamberError.invalidResponse) {
+        try OpenChamberClient.permissionMode(in: response, sessionID: "c", expecting: "ask")
+    }
+    #expect(throws: OpenChamberError.invalidResponse) {
         try OpenChamberClient.permissionMode(in: ["sessions": ["a": true]], sessionID: "a")
     }
 }

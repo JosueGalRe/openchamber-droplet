@@ -375,7 +375,15 @@ struct OpenchamberWidget: View {
                         .help(showingRecent ? "Back to sessions" : "Recent sessions")
                         .accessibilityLabel(showingRecent ? "Back to sessions" : "Recent sessions")
                     }
-                    NewSessionButton(droplet: droplet, context: context)
+                    if let restore = droplet.pendingRestore {
+                        Button { droplet.endAutoRun(restore) } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(DroppyWashCircleButtonStyle(diameter: DroppyWashSize.row, tone: .accent(.orange),
+                                                                     usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                            .help("Auto-approval may still be on. Retry restoring permissions.")
+                            .accessibilityLabel("Retry restoring permissions")
+                    } else {
+                        NewSessionButton(droplet: droplet, context: context)
+                    }
                 }
                 PageSwitch(droplet: droplet, context: context, showingRecent: $showingRecent)
             }
@@ -399,7 +407,8 @@ struct OpenchamberWidget: View {
 
     private var status: HeaderStatus {
         if droplet.pendingRestore != nil {
-            return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: "Auto · Restore pending", tint: .orange, shortTitle: "Auto pending")
+            return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: context.isNarrow ? "Auto pending" : "Auto · Restore pending",
+                                tint: .orange, shortTitle: "Auto pending")
         }
         if droplet.actions.values.contains(.failed) {
             return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: "Action failed", tint: .red)
@@ -423,6 +432,9 @@ struct OpenchamberWidget: View {
         case .failed:
             return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: "Failed", tint: .red)
         case .idle:
+            if !droplet.state.runningWorkflows.isEmpty {
+                return HeaderStatus(symbol: "square.stack.3d.up.fill", title: "Working")
+            }
             return HeaderStatus(symbol: "calendar", title: "Today")
         }
     }
@@ -559,6 +571,7 @@ private struct SessionsPage: View {
     var body: some View {
         let requests = state.requests
         let busy = state.otherSessionIDs(at: Date(), stuck: Set(droplet.stuck.keys))
+        let runs = state.runningWorkflows
         if let request = requests.first(where: { $0.id == selected }) ?? requests.first {
             VStack(alignment: .leading, spacing: 0) {
                 Group {
@@ -577,9 +590,9 @@ private struct SessionsPage: View {
                 requestFooter(request, requests: requests, others: busy)
             }
             .onChange(of: request.id, initial: true) { _, id in selected = id }
-        } else if busy.count == 1 {
+        } else if busy.count == 1, runs.isEmpty {
             SessionHero(droplet: droplet, sessionID: busy[0], context: context)
-        } else if !busy.isEmpty {
+        } else if !busy.isEmpty || !runs.isEmpty {
             VStack(alignment: .leading, spacing: DroppySpacing.smd) {
                 if let open = expanded, busy.contains(open) {
                     let others = Array(busy.filter { $0 != open }.prefix(2))
@@ -591,15 +604,14 @@ private struct SessionsPage: View {
                         SessionLine(droplet: droplet, sessionID: id, oneLine: true) { expanded = id }
                     }
                 } else {
-                    let runs = state.workflows.values.filter { $0.state == .running }.sorted { $0.name < $1.name }
                     ScrollView {
                         VStack(alignment: .leading, spacing: DroppySpacing.smd) {
-                            ForEach(runs, id: \.id) { run in
-                                WorkflowLine(droplet: droplet, run: run)
-                            }
                             ForEach(busy, id: \.self) { id in
                                 SessionLine(droplet: droplet, sessionID: id, oneLine: busy.count + runs.count > 3,
                                             compact: context.isNarrow) { expanded = id }
+                            }
+                            ForEach(runs, id: \.id) { run in
+                                WorkflowLine(droplet: droplet, run: run)
                             }
                         }
                     }
@@ -617,7 +629,11 @@ private struct SessionsPage: View {
     private func requestFooter(_ current: PendingRequest, requests: [PendingRequest], others: [String]) -> some View {
         HStack(spacing: context.isNarrow ? DroppySpacing.xs : DroppySpacing.sm) {
             if requests.count > 1 || others.isEmpty {
-                Text(requests.count > 1 ? "\(requests.count) requests" : "Waiting")
+                if requests.count > 1, let index = requests.firstIndex(of: current) {
+                    Text("\(index + 1) of \(requests.count) ·")
+                } else {
+                    Text("Waiting")
+                }
                 ElapsedText(since: droplet.requestSince[current.id], size: 11)
             } else if let id = others.first {
                 Button { droplet.focus(id) } label: {
@@ -640,8 +656,8 @@ private struct SessionsPage: View {
             let count = requests.count + others.count
             if count > 1 {
                 DroppyKitLiquidMenuButton(title: "Requests and sessions", items: {
-                    requests.map { request in
-                        requestItem(request, selected: request.id == current.id)
+                    requests.enumerated().map { index, request in
+                        requestItem(request, number: requests.count > 1 ? index + 1 : nil, selected: request.id == current.id)
                     } + others.map { id in
                         let label = [state.sessions[id]?.title ?? "Session", droplet.serverLabel(forSession: id)].compactMap { $0 }
                         let symbol = state.activity[id]?.failedAt != nil ? "exclamationmark.triangle" : droplet.stuck[id] == nil ? "play" : "pause"
@@ -666,16 +682,16 @@ private struct SessionsPage: View {
         .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
     }
 
-    private func requestItem(_ request: PendingRequest, selected: Bool) -> DropletLiquidMenuItem {
+    private func requestItem(_ request: PendingRequest, number: Int?, selected: Bool) -> DropletLiquidMenuItem {
         let session = request.sessionID.flatMap { state.sessions[$0] }
-        let (title, symbol): (String, String) = switch request {
-        case let .permission(permission): (session?.title ?? permission.action, "hand.raised")
-        case .question: (session?.title ?? "Question", "questionmark.bubble")
-        case let .workflow(run): (run.name, "square.stack.3d.up")
+        let machine = request.sessionID.flatMap(droplet.serverLabel(forSession:))
+        let (title, symbol, server): (String, String, String?) = switch request {
+        case let .permission(permission): (session?.title ?? permission.action, "hand.raised", machine)
+        case .question: (session?.title ?? "Question", "questionmark.bubble", machine)
+        case let .workflow(run): (run.name, "square.stack.3d.up", droplet.workflowServer(run)?.label)
         }
-        let server = request.sessionID.flatMap(droplet.serverLabel(forSession:))
         let elapsed = droplet.requestSince[request.id].map { Formatting.elapsed(Date().timeIntervalSince($0)) }
-        let label = [title, server, elapsed].compactMap { $0 }.joined(separator: " · ")
+        let label = (number.map { "\($0). " } ?? "") + [title, server, elapsed].compactMap { $0 }.joined(separator: " · ")
         return DropletLiquidMenuItem(id: request.id, title: label, systemImage: symbol, isSelected: selected) {
             self.selected = request.id
         }
@@ -1038,7 +1054,7 @@ private struct ApprovalView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .hoverCard(droplet: droplet, isPresented: $inspecting) {
                         ScrollView {
-                            Text(verbatim: command)
+                            Text(verbatim: command.isEmpty ? permission.action : command)
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                                 .textSelection(.enabled)
@@ -1114,9 +1130,12 @@ private struct FormView: View {
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(2)
             }
-            Text(session.map { "\($0.title) · \($0.project)" } ?? "A session asks")
+            let status = droplet.actions[.form(form.id)]
+            let meta = [droplet.serverLabel(forSession: form.sessionID), session?.title ?? "A session asks", session?.project]
+                .compactMap { $0 }.joined(separator: " · ")
+            Text(verbatim: status?.rawValue ?? meta)
                 .font(.system(size: 12))
-                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                .foregroundStyle(status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
                 .lineLimit(1)
             Spacer(minLength: DroppySpacing.sm)
             if droplet.presenting {
@@ -1124,12 +1143,12 @@ private struct FormView: View {
                     .buttonStyle(DroppyWashPillButtonStyle(height: context.washControlSize, tone: .neutral,
                                                           usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
             } else {
-                NoticeActions(actions: OpenchamberDroplet.answers(
+                WidgetAnswers(actions: OpenchamberDroplet.answers(
                     to: form,
                     pick: { droplet.answer(form, with: $0) },
                     openChamber: { droplet.openSession(form.sessionID) }
-                ), wash: context)
-                .disabled(droplet.actions[.form(form.id)] == .sending)
+                ), context: context)
+                .disabled(status == .sending)
             }
         }
     }
@@ -1297,16 +1316,19 @@ private struct WorkflowApproval: View {
                 .font(.system(size: context.isNarrow ? 14 : 15, weight: .semibold))
                 .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                 .lineLimit(1)
-            Text(verbatim: [Formatting.workflowPlan(run), session?.project].compactMap { $0 }.joined(separator: " · "))
+            let status = droplet.actions[.workflow(run.id)]
+            let meta = [droplet.workflowServer(run)?.label, droplet.presenting ? nil : Formatting.workflowPlan(run), session?.project]
+                .compactMap { $0 }.joined(separator: " · ")
+            Text(verbatim: status?.rawValue ?? meta)
                 .font(.system(size: 12))
-                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                .foregroundStyle(status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
                 .lineLimit(2)
             Spacer(minLength: DroppySpacing.sm)
-            NoticeActions(actions: [
+            WidgetAnswers(actions: [
                 NoticeAction(title: "Approve", role: .accent) { droplet.decide(run, approve: true) },
                 NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
-            ], wash: context)
-            .disabled(droplet.actions[.workflow(run.id)] == .sending)
+            ], context: context)
+            .disabled(status == .sending)
         }
     }
 }
@@ -1334,7 +1356,7 @@ private struct WorkflowLine: View {
         .contentShape(Rectangle())
         .onTapGesture { if let id = run.parentSessionID { droplet.openSession(id) } }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(run.parentSessionID == nil ? [] : .isButton)
     }
 }
 
@@ -2013,22 +2035,31 @@ struct SessionFocus: View {
                     ContextMeter(share: share)
                 }
                 Spacer(minLength: DroppySpacing.sm)
-                // A finished turn takes a quick reply here; the rest is OpenChamber's.
-                if !activity.isBusy {
-                    if let status = droplet.actions[.message(id)] {
-                        Text(status.rawValue).font(.system(size: 12)).foregroundStyle(status == .failed ? Color.red : .secondary)
-                    }
-                    ForEach(Array(droplet.quickReplies.prefix(2).enumerated()), id: \.offset) { _, text in
+                if let status = droplet.actions[.message(id)] {
+                    Text(status.rawValue).font(.system(size: 12)).foregroundStyle(status == .failed ? Color.red : .secondary)
+                }
+                if activity.isBusy { replyButton(id) }
+            }
+            if !activity.isBusy {
+                HStack(spacing: DroppySpacing.sm) {
+                    ForEach(Array(droplet.quickReplies(for: id).enumerated()), id: \.offset) { _, text in
                         Button(text) { droplet.send(text, to: id) }
                             .buttonStyle(DroppyQuietButtonStyle(size: .small))
                             .disabled(droplet.actions[.message(id)] == .sending)
+                            .help(text)
                     }
+                    Spacer(minLength: 0)
+                    replyButton(id)
                 }
-                Button("Reply in OpenChamber") { droplet.openSession(id) }
-                    .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
+                .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func replyButton(_ id: String) -> some View {
+        Button("Reply in OpenChamber") { droplet.openSession(id) }
+            .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
     }
 }
 
@@ -2539,24 +2570,38 @@ struct HiddenWhilePresenting: View {
     }
 }
 
+/// Keep the shelf's answer row in the wash family, even for long options.
+private struct WidgetAnswers: View {
+    let actions: [NoticeAction]
+    let context: ShelfWidgetContext
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: DroppySpacing.xsm) {
+                ForEach(actions.indices, id: \.self) { index in
+                    let action = actions[index]
+                    Button(action.title, action: action.run)
+                        .buttonStyle(DroppyWashPillButtonStyle(height: DroppyWashSize.row,
+                            tone: action.role == .accent ? .accent(.orange) : .neutral,
+                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                        .lineLimit(1)
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// A card's decisions in a row, leading, the way Droppy's own cards lay them out.
 struct NoticeActions: View {
     let actions: [NoticeAction]
-    /// In a shelf widget, whose controls are the wash: the accent stays the
-    /// accent and every other answer is neutral. A HUD card keeps the glass.
-    var wash: ShelfWidgetContext? = nil
 
     var body: some View {
         HStack(spacing: DroppySpacing.xsm) {
             ForEach(actions.indices, id: \.self) { index in
                 let action = actions[index]
-                if let wash {
-                    Button(action.title, action: action.run).buttonStyle(DroppyWashPillButtonStyle(
-                        height: wash.washControlSize,
-                        tone: action.role == .accent ? .accent(.orange) : .neutral,
-                        usesAdaptiveForegrounds: wash.usesAdaptiveForegrounds
-                    ))
-                } else {
+                Group {
                     switch action.role {
                     case .accent:
                         Button(action.title, action: action.run).buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
@@ -2566,6 +2611,7 @@ struct NoticeActions: View {
                         Button(action.title, action: action.run).buttonStyle(DroppyQuietButtonStyle(size: .small, destructive: true))
                     }
                 }
+                .help(action.title)
             }
             Spacer(minLength: 0)
         }
@@ -2769,7 +2815,7 @@ struct OpenchamberSettings: View {
                     ForEach(0..<3, id: \.self) { index in
                         DropletControlRow(
                             title: ["First", "Second", "Third"][index],
-                            infoTip: index == 0 ? "Buttons on a finished or failed turn's card, sent to the session as they read. The first is the accented one; leave one empty to drop it." : nil
+                            infoTip: index == 0 ? "The defaults below are for file changes. They adapt after failures and replies without changes. Edit a slot to use your own words every time, or clear it to hide it." : nil
                         ) {
                             TextField("", text: quickReply(index), prompt: Text(OpenchamberDroplet.defaultQuickReplies[index]))
                                 .dropletGlassTextField()

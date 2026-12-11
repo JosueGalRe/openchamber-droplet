@@ -115,6 +115,20 @@ struct SessionActivity: Equatable, Sendable {
     var reasoning: String?
 
     var isBusy: Bool { busySince != nil }
+
+    /// Delivery and reconnect snapshots can reveal a new turn before its start event.
+    mutating func clearResult() {
+        guard endedAt != nil else { return }
+        finishedAt = nil
+        failedAt = nil
+        failureMessage = nil
+        lastText = nil
+        promptID = nil
+        prompt = nil
+        calls = []
+        steps = 0
+    }
+
     /// The call the session is in, if it is in one.
     var currentCall: ToolCall? { calls.last(where: { $0.mark == .running }) ?? (isBusy ? calls.last : nil) }
 
@@ -523,7 +537,11 @@ struct ActivityState: Equatable, Sendable {
         for id in unknownSessionIDs where owner.sessions[id] != nil { apply(.sessionDeleted(id)) }
     }
 
-    /// Runs waiting for you to approve them, oldest name first.
+    var runningWorkflows: [WorkflowRun] {
+        workflows.values.filter { $0.state == .running }.sorted { $0.name < $1.name }
+    }
+
+    /// Runs waiting for you to approve them, in name order.
     var workflowsAwaitingApproval: [WorkflowRun] {
         workflows.values.filter { $0.state == .awaitingApproval }.sorted { $0.name < $1.name }
     }
@@ -615,11 +633,9 @@ struct ActivityState: Equatable, Sendable {
 
         case let .executionStarted(id, at):
             var session = activity[id, default: SessionActivity()]
+            session.clearResult()
             session.busySince = session.busySince ?? at
             session.retry = nil
-            session.failedAt = nil
-            session.finishedAt = nil
-            session.failureMessage = nil
             // A new turn: last turn's words no longer describe what it is doing.
             session.lastText = nil
             session.liveText = nil
@@ -645,6 +661,7 @@ struct ActivityState: Equatable, Sendable {
 
         case let .retryScheduled(id, attempt, at, scheduled):
             var session = activity[id, default: SessionActivity()]
+            session.clearResult()
             session.busySince = session.busySince ?? scheduled
             session.retry = Retry(attempt: attempt, scheduled: scheduled, at: at)
             activity[id] = session
@@ -708,6 +725,7 @@ struct ActivityState: Equatable, Sendable {
 
         case let .promptDelivered(id, messageID, text):
             var session = activity[id, default: SessionActivity()]
+            if session.promptID != messageID { session.clearResult() }
             let queued = session.queuedPrompts.removeValue(forKey: messageID)
             session.promptID = messageID
             session.prompt = text ?? queued
@@ -772,11 +790,7 @@ struct ActivityState: Equatable, Sendable {
     /// A turn running since `since`: an earlier start corrects one taken from
     /// when the droplet first saw it, and a later one never moves it on.
     private mutating func markBusy(_ id: String, since: Date) {
-        if activity[id]?.endedAt != nil {
-            activity[id]?.finishedAt = nil
-            activity[id]?.failedAt = nil
-            activity[id]?.failureMessage = nil
-        }
+        activity[id]?.clearResult()
         let current = activity[id]?.busySince ?? since
         activity[id, default: SessionActivity()].busySince = min(current, since)
     }
@@ -799,6 +813,7 @@ struct ActivityState: Equatable, Sendable {
     /// history has it, under whatever was heard live since.
     mutating func recover(_ turn: RecoveredTurn, sessionID id: String) {
         var session = activity[id, default: SessionActivity()]
+        if let prompt = session.promptID, turn.promptID != prompt { return }
         let heard = Set(session.calls.map(\.id))
         let earlier = turn.calls.filter { !heard.contains($0.id) }
         session.calls = Array((earlier + session.calls).suffix(Self.recentCallLimit))

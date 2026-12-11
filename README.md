@@ -49,6 +49,10 @@ requests answered and lines changed. The clock in the Sessions header opens **Re
 the last result of up to ten sessions, newest first. Select one to read the reply or
 error and see the change totals. Recent results stay in memory, not in preferences.
 
+<p align="center">
+  <img src="docs/images/recent.png" width="680" alt="Recent results from this Mac and devbox, newest first, with time, line changes and a build error">
+</p>
+
 ### Approvals without switching apps
 
 <p align="center">
@@ -63,7 +67,7 @@ check Usage, an orange dot marks the queue. Hover a command to read it in full. 
 offers temporary approval and, in the widget only, **Always allow**.
 
 <p align="center">
-  <img src="docs/images/permission.png" width="680" alt="The shelf widget with a pending request on top: Allow once, Always and Reject, and the other running session below">
+  <img src="docs/images/permission.png" width="680" alt="One session waits for permission, two are running. Allow once, more options and Reject sit above a stalled session and the All menu.">
 </p>
 
 Cards also tell you when a turn ends, with the lines and files it changed, when it fails,
@@ -78,15 +82,19 @@ switch.
 
 ### Talking back without a window
 
-A finished or failed turn's card has one-click replies (*Commit it*, *Run the tests*,
-*Continue*, your own in settings) and, when the turn changed files, an undo that asks first
-and can be brought back until the session's next message. A permission card can **Let it
-run 15m**: the session's requests are approved for a quarter of an hour, a yellow ring
-counts it down beside the notch. If the server goes offline, **Restore pending** stays
-visible until the server confirms the previous mode. The droplet retries automatically.
-Bind **Talk to the OpenChamber
-session that needs you**, press it, speak, press it again: the words go to the session. Drop
-files on a session to hand them over.
+A turn's card and its expanded view offer replies that fit the result: *Retry* or
+*Diagnose this* after a failure, *Commit it* or *Run the tests* after file changes,
+and *Summarize* or *Next steps?* otherwise. Custom replies in settings keep their
+positions, and a blank hides that button. Undo asks before rolling back file changes.
+You can bring them back until the session's next message.
+
+**Let it run for 15 minutes** approves the session's requests for a quarter of an hour.
+A yellow ring counts it down beside the notch. If the server goes offline, **Restore
+pending** stays visible until the server confirms the previous mode. The droplet
+retries automatically.
+
+Bind **Talk to the OpenChamber session that needs you**, press it, speak, press it
+again: the words go to the session. Drop files on a session to hand them over.
 
 ### Noticing what you'd miss
 
