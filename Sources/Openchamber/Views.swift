@@ -394,11 +394,11 @@ struct OpenchamberWidget: View {
         guard droplet.tab == .sessions else {
             return HeaderStatus(symbol: "gauge.with.dots.needle.33percent", title: "Usage")
         }
-        let busy = droplet.state.busySessionIDs.count
+        let busy = droplet.state.runningSessionIDs.count
         switch droplet.phase {
         case let .waiting(count):
             let running = busy > 0 && !context.isNarrow ? " · \(busy) running" : ""
-            return HeaderStatus(symbol: "hand.raised.fill", title: (context.isNarrow ? "Waiting" : "\(count) waiting") + running, tint: .orange,
+            return HeaderStatus(symbol: "hand.raised.fill", title: "\(count) waiting" + running, tint: .orange,
                                 shortTitle: "\(count) waiting")
         case .working:
             return HeaderStatus(symbol: "play.fill", title: busy == 1 ? "Working" : "\(busy) running")
@@ -512,11 +512,15 @@ private struct PageSwitch: View {
 
     private func segment(_ tab: OpenchamberDroplet.WidgetTab, symbol: String, label: String) -> some View {
         let selected = droplet.tab == tab
+        let waiting = tab == .sessions && !selected && droplet.state.pendingCount > 0
         return Button { droplet.select(tab) } label: { Image(systemName: symbol) }
         .buttonStyle(DroppyWashChoiceButtonStyle(isSelected: selected, accent: .green, isIconOnly: true,
                                                  usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
-        .help(label)
-        .accessibilityLabel(label)
+        .overlay(alignment: .topTrailing) {
+            if waiting { Circle().fill(.orange).frame(width: 6, height: 6).allowsHitTesting(false) }
+        }
+        .help(waiting ? "Sessions · Requests waiting" : label)
+        .accessibilityLabel(waiting ? "Sessions · Requests waiting" : label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -530,32 +534,37 @@ private struct SessionsPage: View {
     let context: ShelfWidgetContext
     /// The session opened from the list; the others fold to a line each.
     @State private var expanded: String?
+    @State private var selected: String?
 
     private var state: ActivityState { droplet.state }
 
     var body: some View {
-        let ask = state.leadQuestions.first
-        // A lead's question stands for it, and leaves room for what runs.
-        let busy = state.busySessionIDs.filter { $0 != ask?.sessionID }
-        if let permission = state.permissions.first {
-            ApprovalView(droplet: droplet, permission: permission, context: context)
-            let others = busy.filter { $0 != permission.sessionID }
-            if !context.isNarrow, let other = others.last {
-                Spacer(minLength: DroppySpacing.sm)
-                SessionLine(droplet: droplet, sessionID: other, oneLine: true, more: others.count - 1) { droplet.openSession(other) }
+        let requests = state.requests
+        let busy = state.otherSessionIDs(at: Date(), stuck: Set(droplet.stuck.keys))
+        if let request = requests.first(where: { $0.id == selected }) ?? requests.first {
+            VStack(alignment: .leading, spacing: 0) {
+                Group {
+                    switch request {
+                    case let .permission(permission):
+                        ApprovalView(droplet: droplet, permission: permission, context: context)
+                    case let .question(form):
+                        FormView(droplet: droplet, form: form, context: context)
+                    case let .workflow(run):
+                        WorkflowApproval(droplet: droplet, run: run, context: context)
+                    }
+                }
+                .id(request.id)
+                .transition(DroppyTransition.element)
+                Spacer(minLength: DroppySpacing.xs)
+                requestFooter(request, requests: requests, others: busy)
             }
-        } else if let form = state.forms.first ?? state.pages.first {
-            FormView(droplet: droplet, form: form, context: context)
-        } else if let run = state.workflowsAwaitingApproval.first {
-            WorkflowApproval(droplet: droplet, run: run, context: context)
-        } else if let ask, busy.isEmpty {
-            FormView(droplet: droplet, form: ask, context: context)
-        } else if busy.count == 1, ask == nil {
+            .onChange(of: request.id, initial: true) { _, id in selected = id }
+        } else if busy.count == 1 {
             SessionHero(droplet: droplet, sessionID: busy[0], context: context)
         } else if !busy.isEmpty {
             VStack(alignment: .leading, spacing: DroppySpacing.smd) {
                 if let open = expanded, busy.contains(open) {
-                    let others = Array(busy.filter { $0 != open }.suffix(2).reversed())
+                    let others = Array(busy.filter { $0 != open }.prefix(2))
                     SessionHero(droplet: droplet, sessionID: open, context: context,
                                 lastTextLines: others.count > 1 ? 0 : 1) { expanded = nil }
                         .id(open)
@@ -564,33 +573,93 @@ private struct SessionsPage: View {
                         SessionLine(droplet: droplet, sessionID: id, oneLine: true) { expanded = id }
                     }
                 } else {
-                    // Two lines a session fit three; past that a line each, so
-                    // every one shows up to five and the last counts the rest.
-                    // A running workflow takes the first line for all its agents.
                     let runs = state.workflows.values.filter { $0.state == .running }.sorted { $0.name < $1.name }
-                    let lines = min(runs.count, 1) + (ask == nil ? 0 : 1)
-                    let oneLine = busy.count + lines > 3
-                    let rows = Array(busy.suffix((oneLine ? 5 : 3) - lines).reversed())
-                    if let ask {
-                        LeadLine(droplet: droplet, ask: ask, more: state.leadQuestions.count - 1)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DroppySpacing.smd) {
+                            ForEach(runs, id: \.id) { run in
+                                WorkflowLine(droplet: droplet, run: run)
+                            }
+                            ForEach(busy, id: \.self) { id in
+                                SessionLine(droplet: droplet, sessionID: id, oneLine: busy.count + runs.count > 3,
+                                            compact: context.isNarrow) { expanded = id }
+                            }
+                        }
                     }
-                    if let run = runs.first {
-                        WorkflowLine(droplet: droplet, run: run, more: runs.count - 1)
-                    }
-                    ForEach(rows, id: \.self) { id in
-                        SessionLine(droplet: droplet, sessionID: id, oneLine: oneLine, compact: context.isNarrow,
-                                    more: id == rows.last ? busy.count - rows.count : 0) { expanded = id }
-                    }
-                    Spacer(minLength: 0)
+                    .scrollBounceBehavior(.basedOnSize)
                 }
             }
             .onChange(of: busy) { _, ids in
                 if let open = expanded, !ids.contains(open) { expanded = nil }
             }
-        } else if case let .failed(id) = droplet.phase {
-            SessionHero(droplet: droplet, sessionID: id, context: context)
         } else {
             TodayPage(droplet: droplet, context: context)
+        }
+    }
+
+    private func requestFooter(_ current: PendingRequest, requests: [PendingRequest], others: [String]) -> some View {
+        HStack(spacing: context.isNarrow ? DroppySpacing.xs : DroppySpacing.sm) {
+            if requests.count > 1 || others.isEmpty {
+                Text(requests.count > 1 ? "\(requests.count) requests" : "Waiting")
+                ElapsedText(since: droplet.requestSince[current.id], size: 11)
+            } else if let id = others.first {
+                Button { droplet.focus(id) } label: {
+                    HStack(spacing: context.isNarrow ? DroppySpacing.xs : DroppySpacing.sm) {
+                        Text(state.sessions[id]?.title ?? "Session")
+                            .fontWeight(.medium)
+                            .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                        let activity = state.activity[id]
+                        NarrationText(narration: activity?.narration, failed: activity?.failedAt != nil,
+                                      size: 11, stuck: droplet.stuck[id], hidesObject: context.isNarrow || droplet.presenting)
+                            .layoutPriority(droplet.stuck[id] == nil ? 0 : 1)
+                        if !context.isNarrow, let machine = droplet.serverLabel(forSession: id) {
+                            Text(verbatim: "· \(machine)").foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+            let count = requests.count + others.count
+            if count > 1 {
+                DroppyKitLiquidMenuButton(title: "Requests and sessions", items: {
+                    requests.map { request in
+                        requestItem(request, selected: request.id == current.id)
+                    } + others.map { id in
+                        let label = [state.sessions[id]?.title ?? "Session", droplet.serverLabel(forSession: id)].compactMap { $0 }
+                        let symbol = state.activity[id]?.failedAt != nil ? "exclamationmark.triangle" : droplet.stuck[id] == nil ? "play" : "pause"
+                        return DropletLiquidMenuItem(id: id, title: label.joined(separator: " · "), systemImage: symbol,
+                                                     beginsGroup: id == others.first) { droplet.focus(id) }
+                    }
+                }) {
+                    HStack(spacing: DroppySpacing.xs) {
+                        Text("All \(count)")
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, DroppySpacing.sm)
+                    .frame(height: DroppyWashSize.row)
+                    .background(AdaptiveColors.notchSurfaceCardFill, in: Capsule())
+                }
+                .accessibilityLabel("Show all \(count) requests and sessions")
+            }
+        }
+        .font(.system(size: context.isNarrow ? 11 : 12))
+        .lineLimit(1)
+        .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+    }
+
+    private func requestItem(_ request: PendingRequest, selected: Bool) -> DropletLiquidMenuItem {
+        let session = request.sessionID.flatMap { state.sessions[$0] }
+        let (title, symbol): (String, String) = switch request {
+        case let .permission(permission): (session?.title ?? permission.action, "hand.raised")
+        case .question: (session?.title ?? "Question", "questionmark.bubble")
+        case let .workflow(run): (run.name, "square.stack.3d.up")
+        }
+        let server = request.sessionID.flatMap(droplet.serverLabel(forSession:))
+        let elapsed = droplet.requestSince[request.id].map { Formatting.elapsed(Date().timeIntervalSince($0)) }
+        let label = [title, server, elapsed].compactMap { $0 }.joined(separator: " · ")
+        return DropletLiquidMenuItem(id: request.id, title: label, systemImage: symbol, isSelected: selected) {
+            self.selected = request.id
         }
     }
 }
@@ -617,7 +686,7 @@ private struct SessionHero: View {
         let session = droplet.state.sessions[sessionID]
         let activity = droplet.state.activity[sessionID] ?? SessionActivity()
         let provider = session?.providerID ?? ""
-        let failed = droplet.phase == .failed(sessionID: sessionID)
+        let failed = activity.failedAt != nil && !activity.isBusy
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: DroppySpacing.sm) {
                 AgentMark(provider: provider, size: compact ? 16 : 20)
@@ -758,8 +827,6 @@ private struct SessionLine: View {
     let oneLine: Bool
     /// A narrow row keeps the server, which tells the sessions apart, and drops the project.
     var compact = false
-    /// Sessions running that have no row of their own on the page.
-    var more = 0
     let tap: () -> Void
     @State private var dropTargeted = false
 
@@ -770,7 +837,8 @@ private struct SessionLine: View {
         let title = Text(session?.title ?? "Session")
             .font(.system(size: 13, weight: oneLine ? .medium : .semibold))
             .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-        let doing: String? = stuck.map { droplet.presenting ? $0.headline : $0.sentence }
+        let failed = activity.failedAt != nil && !activity.isBusy
+        let doing: String? = failed ? "Failed" : stuck.map { droplet.presenting ? $0.headline : $0.sentence }
             ?? activity.narration.map { droplet.presenting ? $0.verb : $0.sentence }
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: DroppySpacing.sm) {
@@ -782,18 +850,12 @@ private struct SessionLine: View {
                         .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                         + title + Text(verbatim: doing.map { "  " + $0 } ?? "")
                         .font(.system(size: 12))
-                        .foregroundStyle(stuck == nil ? AdaptiveColors.notchSurfaceTertiaryText : Color.yellow))
+                        .foregroundStyle(failed ? .red : stuck == nil ? AdaptiveColors.notchSurfaceTertiaryText : Color.yellow))
                         .lineLimit(1)
                 } else {
                     title.lineLimit(1)
                 }
                 Spacer(minLength: DroppySpacing.sm)
-                if more > 0 {
-                    Text(verbatim: "+\(more) more")
-                        .font(.system(size: 11))
-                        .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
-                        .fixedSize()
-                }
                 SessionMarks(droplet: droplet, sessionID: sessionID)
                 if let run = droplet.autoRuns[sessionID] {
                     AutoRunBadge(droplet: droplet, run: run)
@@ -802,7 +864,7 @@ private struct SessionLine: View {
             }
             if !oneLine {
                 HStack(spacing: DroppySpacing.sm) {
-                    NarrationText(narration: activity.narration, failed: false, size: 12, stuck: stuck, hidesObject: droplet.presenting)
+                    NarrationText(narration: activity.narration, failed: failed, size: 12, stuck: stuck, hidesObject: droplet.presenting)
                     Spacer(minLength: DroppySpacing.sm)
                     Text([droplet.serverLabel(forSession: sessionID),
                           compact ? nil : Formatting.parent(of: session, in: droplet.state) ?? session?.project].compactMap { $0 }.joined(separator: " · "))
@@ -926,7 +988,7 @@ private struct ApprovalView: View {
         let command = permission.resources.joined(separator: "\n")
         let status = droplet.actions[.permission(permission.id)]
         let meta = [droplet.serverLabel(forSession: permission.sessionID), session?.project].compactMap { $0 }.joined(separator: " · ")
-        VStack(alignment: .leading, spacing: DroppySpacing.xsm) {
+        VStack(alignment: .leading, spacing: DroppySpacing.xs) {
             HStack(spacing: DroppySpacing.xsm) {
                 if !context.isNarrow { AgentMark(provider: session?.providerID ?? "", size: 16) }
                 Text(session?.title ?? "A session")
@@ -955,6 +1017,7 @@ private struct ApprovalView: View {
             } else {
                 request(command, size: context.isNarrow ? 11 : 11.5)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .hoverCard(droplet: droplet, isPresented: $inspecting) {
                         ScrollView {
                             Text(verbatim: command)
@@ -967,7 +1030,6 @@ private struct ApprovalView: View {
                         .padding(DroppySpacing.md)
                     }
             }
-            if context.isNarrow { Spacer(minLength: 0) }
             HStack(spacing: DroppySpacing.xsm) {
                 Button("Allow once") { droplet.reply(to: permission, decision: "once") }
                     .buttonStyle(wash(.accent(.orange)))
@@ -990,7 +1052,7 @@ private struct ApprovalView: View {
             }
             .disabled(status == .sending)
         }
-        .padding(context.isNarrow ? 0 : DroppySpacing.smd)
+        .padding(context.isNarrow ? 0 : DroppySpacing.sm)
         .background {
             if !context.isNarrow {
                 RoundedRectangle(cornerRadius: DroppyRadius.medium, style: .continuous).fill(AdaptiveColors.notchSurfaceCardFill)
@@ -999,9 +1061,9 @@ private struct ApprovalView: View {
     }
 
     /// Allowing is what the widget is for; every other answer is neutral. The
-    /// answers are the widget's last row when narrow, a row inside the card when not.
+    /// answers sit in a row above the request selector.
     private func wash(_ tone: DroppyWashTone) -> DroppyWashPillButtonStyle {
-        DroppyWashPillButtonStyle(height: context.isNarrow ? context.washControlSize : DroppyWashSize.row,
+        DroppyWashPillButtonStyle(height: DroppyWashSize.row,
                                   tone: tone, usesAdaptiveForegrounds: context.usesAdaptiveForegrounds)
     }
 
@@ -1231,46 +1293,10 @@ private struct WorkflowApproval: View {
     }
 }
 
-/// What a lead asks, as the first line over the sessions that run.
-private struct LeadLine: View {
-    @ObservedObject var droplet: OpenchamberDroplet
-    let ask: PendingForm
-    var more = 0
-
-    var body: some View {
-        HStack(spacing: DroppySpacing.sm) {
-            Image(systemName: "questionmark.bubble.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.orange)
-                .frame(width: 16)
-            (Text(droplet.state.sessions[ask.sessionID]?.title ?? "A lead")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                + Text(verbatim: "  ") + Text(Formatting.inlineMarkdown(droplet.presenting ? "Question hidden" : ask.title))
-                .font(.system(size: 12))
-                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
-            Spacer(minLength: DroppySpacing.sm)
-            if ask.moreQuestions + more > 0 {
-                Text(verbatim: "+\(ask.moreQuestions + more)")
-                    .font(.system(size: 12))
-                    .monospacedDigit()
-                    .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
-                    .fixedSize()
-            }
-        }
-        .lineLimit(1)
-        .contentShape(Rectangle())
-        .onTapGesture { droplet.openSession(ask.sessionID) }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-    }
-}
-
 /// A running workflow on one line: its name, the phase and the agents done.
 private struct WorkflowLine: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let run: WorkflowRun
-    var more = 0
 
     var body: some View {
         HStack(spacing: DroppySpacing.sm) {
@@ -1281,7 +1307,7 @@ private struct WorkflowLine: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
             Spacer(minLength: DroppySpacing.sm)
-            Text(verbatim: Formatting.workflowTally(run) + (more > 0 ? " · +\(more)" : ""))
+            Text(verbatim: Formatting.workflowTally(run))
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)

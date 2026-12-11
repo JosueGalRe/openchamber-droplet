@@ -352,6 +352,34 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.sessions["child"]?.ownerID == nil)
 }
 
+@Test func theInboxKeepsEveryRequestButCountsEachSessionOnlyOnce() {
+    var mac = ActivityState()
+    mac.apply(.executionStarted(sessionID: "waiting", at: t0))
+    mac.apply(.permissionAsked(PendingPermission(id: "p", sessionID: "waiting", action: "bash", resources: [], directory: nil)))
+    mac.apply(.formCreated(PendingForm(id: "f", sessionID: "waiting", title: "Which?")))
+    var remote = ActivityState()
+    remote.apply(.pageWaiting(PendingForm(id: "page", sessionID: "remote", title: "Review")))
+    remote.apply(.workflowChanged(WorkflowRun(id: "run", name: "Review", state: .awaitingApproval, phases: [])))
+    remote.apply(.executionStarted(sessionID: "running", at: t0))
+    var merged = ActivityState.merged([mac, remote])
+    #expect(merged.requests.count == 4)
+    #expect(merged.phase(at: t0) == .waiting(count: 3))
+    #expect(merged.runningSessionIDs == ["running"])
+    let selected = merged.requests[2]
+    merged.apply(.permissionSettled(sessionID: "waiting", requestID: "p"))
+    #expect(merged.requests.first { $0.id == selected.id } == selected)
+    #expect(merged.waitingSessionIDs == ["waiting", "remote"])
+}
+
+@Test func failuresAndStallsComeBeforeHealthySessions() {
+    var state = ActivityState()
+    state.apply(.executionStarted(sessionID: "busy", at: t0))
+    state.apply(.executionStarted(sessionID: "quiet", at: t0.addingTimeInterval(1)))
+    state.apply(.executionEnded(sessionID: "failed", outcome: .failed, at: t0))
+    #expect(state.otherSessionIDs(at: t0, stuck: ["quiet"]) == ["failed", "quiet", "busy"])
+    #expect(state.otherSessionIDs(at: t0.addingTimeInterval(ActivityState.failureTTL), stuck: []) == ["busy", "quiet"])
+}
+
 @Test @MainActor func theCommandCenterListsWhatNeedsYouFirstAndEachSessionOnce() {
     let state = state(after: [
         wire("session.execution.started", ["sessionID": "s1"]),

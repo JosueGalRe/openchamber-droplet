@@ -36,6 +36,8 @@ whether a session is done, stuck or waiting on you.
 Every running session gets a row: its title, what it is doing in plain words (*Running
 swift test*, *Editing Views.swift*, *Writing…*), the server and project it runs in, and how
 long the turn has taken. Sessions from this Mac and your remote hosts sit side by side.
+Sessions that need a decision count as waiting, not running. Failures and stalled
+sessions come before healthy ones. Scroll through longer lists.
 A session on its own shows its words as the agent writes them, its model by name
 (*Opus 5.5 xhigh*, not `claude-opus-5-5`) and how full its context window is. Hover what a
 session is doing to read the whole command and its last message; click a session to open
@@ -53,7 +55,9 @@ requests answered and lines changed.
 
 When an agent asks for permission, a card drops from the notch with the exact command.
 Allow it once or reject it and keep working. The card stays until you answer, and the
-widget keeps every pending request. Hover the command to read it in full. **…**
+widget keeps every pending request. **All** lets you choose a permission, question
+or workflow across machines in any order, or inspect another session. While you
+check Usage, an orange dot marks the queue. Hover a command to read it in full. **…**
 offers temporary approval and, in the widget only, **Always allow**.
 
 <p align="center">

@@ -77,6 +77,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var serverStates: [String: ServerState] = [:]
     /// Every server's activity merged, recomputed on each change.
     @Published private(set) var state = ActivityState()
+    private(set) var requestSince: [String: Date] = [:]
     @Published private(set) var phase: ActivityPhase = .idle
     /// When the notch started waiting on you, for the time its row reads.
     private var waitingSince: Date?
@@ -1493,7 +1494,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// the lock screen. Cheap to call often: the host diffs before it redraws.
     private func publish(now: Date = Date()) {
         let merged = ActivityState.merged(servers.compactMap { serverStates[$0.id]?.activity })
-        if merged != state { state = merged }
+        if merged != state {
+            let ids = Set(merged.requests.map(\.id))
+            requestSince = requestSince.filter { ids.contains($0.key) }
+            for id in ids where requestSince[id] == nil { requestSince[id] = now }
+            state = merged
+        }
         announceNewPermissions()
         announceNewForms()
         announceWorkflowApprovals()
@@ -1561,9 +1567,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 // Auto-approval says why it held a request after the card is up:
                 // the same id redraws the card in place with the reason.
                 guard let held, announcedHeld[permission.id] != held else { continue }
-            } else {
-                // A request must not wait behind the usage page.
-                if tab != .sessions { tab = .sessions }
             }
             announcedPermissions.insert(permission.id)
             announcedHeld[permission.id] = held
@@ -1727,7 +1730,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard showsQuestionCards, let host else { return }
         for form in asks where !announcedForms.contains(form.id) {
             announcedForms.insert(form.id)
-            if tab != .sessions { tab = .sessions }
             guard !openChamberIsInFront else { continue }
             let session = state.sessions[form.sessionID]
             let meta = ([form.moreQuestions > 0 ? "+\(form.moreQuestions) more" : nil, session?.project, serverLabel(forSession: form.sessionID)])
@@ -1784,7 +1786,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard showsPermissionCards, let host else { return }
         for run in waiting where !announcedWorkflows.contains(run.id) {
             announcedWorkflows.insert(run.id)
-            if tab != .sessions { tab = .sessions }
             let session = run.parentSessionID.flatMap { state.sessions[$0] }
             let meta = [session?.project, run.parentSessionID.flatMap(serverLabel(forSession:))].compactMap { $0 }.joined(separator: " · ")
             _ = host.hud.present(DropletHUDRequest(
@@ -1945,7 +1946,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// `short` leaves out what runs.
     func standing(at now: Date, short: Bool = false) -> String {
         guard case let .waiting(count) = phase else { return Self.summary(of: phase, now: now) }
-        let busy = short ? 0 : state.busySessionIDs.count
+        let busy = short ? 0 : state.runningSessionIDs.count
         return (["\(count) \(count == 1 ? "needs" : "need") you"] + (busy > 0 ? ["\(busy) running"] : [])).joined(separator: " · ")
     }
 
@@ -2020,10 +2021,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// waits on you. Nil for one session, which needs no dot, and past four,
     /// which the wing has no room for.
     var sessionDots: [Bool]? {
-        let busy = state.busySessionIDs
-        guard (2...4).contains(busy.count) else { return nil }
+        let live = state.liveSessionIDs
+        guard (2...4).contains(live.count), !state.workflowsAwaitingApproval.contains(where: { $0.parentSessionID == nil }) else { return nil }
         let waiting = Set(state.waitingSessionIDs)
-        return busy.map(waiting.contains)
+        return live.map(waiting.contains)
     }
 
     var glyphMotion: ChamberGlyphMotion {

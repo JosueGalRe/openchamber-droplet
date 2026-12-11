@@ -230,6 +230,29 @@ struct PendingForm: Equatable, Identifiable, Sendable {
     var choice: FormChoice? = nil
 }
 
+/// A selection follows a particular request, even if the same session has several.
+enum PendingRequest: Identifiable, Equatable {
+    case permission(PendingPermission)
+    case question(PendingForm)
+    case workflow(WorkflowRun)
+
+    var id: String {
+        switch self {
+        case let .permission(item): "permission:\(item.sessionID):\(item.id)"
+        case let .question(item): "question:\(item.sessionID):\(item.id)"
+        case let .workflow(run): "workflow:\(run.id)"
+        }
+    }
+
+    var sessionID: String? {
+        switch self {
+        case let .permission(item): item.sessionID
+        case let .question(item): item.sessionID
+        case let .workflow(run): run.parentSessionID
+        }
+    }
+}
+
 /// A form that is a single pick from a list of options.
 struct FormChoice: Equatable, Sendable {
     struct Option: Equatable, Sendable {
@@ -412,6 +435,13 @@ struct ActivityState: Equatable, Sendable {
 
     var pendingCount: Int { permissions.count + forms.count + pages.count + workflowsAwaitingApproval.count + leadQuestions.count }
 
+    var requests: [PendingRequest] {
+        permissions.map(PendingRequest.permission)
+            + (forms + pages).map(PendingRequest.question)
+            + workflowsAwaitingApproval.map(PendingRequest.workflow)
+            + leadQuestions.map(PendingRequest.question)
+    }
+
     /// Sessions that cannot go on without you, permissions first, each once.
     var blockedSessionIDs: [String] {
         var seen = Set<String>()
@@ -436,6 +466,25 @@ struct ActivityState: Equatable, Sendable {
     var liveSessionIDs: [String] {
         let waiting = waitingSessionIDs
         return waiting + busySessionIDs.filter { !waiting.contains($0) }
+    }
+
+    var runningSessionIDs: [String] {
+        let waiting = Set(waitingSessionIDs)
+        return busySessionIDs.filter { !waiting.contains($0) }
+    }
+
+    func otherSessionIDs(at now: Date, stuck: Set<String>) -> [String] {
+        let waiting = Set(waitingSessionIDs)
+        let failed = recentFailures(at: now).filter { !waiting.contains($0) }
+        let running = runningSessionIDs
+        return failed + running.filter(stuck.contains) + running.filter { !stuck.contains($0) }
+    }
+
+    private func recentFailures(at now: Date) -> [String] {
+        activity.compactMap { id, session -> (String, Date)? in
+            guard !session.isBusy, let at = session.failedAt, now.timeIntervalSince(at) < Self.failureTTL else { return nil }
+            return (id, at)
+        }.sorted { $0.1 > $1.1 }.map(\.0)
     }
 
     /// Every server's state as one, for the notch. Each server keeps its own
@@ -473,7 +522,7 @@ struct ActivityState: Equatable, Sendable {
     var busySessionIDs: [String] {
         activity
             .filter { $0.value.isBusy && !hasBusyAncestor($0.key) }
-            .sorted { ($0.value.busySince ?? .distantPast) < ($1.value.busySince ?? .distantPast) }
+            .sorted { ($0.value.busySince ?? .distantPast, $0.key) < ($1.value.busySince ?? .distantPast, $1.key) }
             .map(\.key)
     }
 
@@ -497,13 +546,12 @@ struct ActivityState: Equatable, Sendable {
     }
 
     func phase(at now: Date) -> ActivityPhase {
-        if pendingCount > 0 { return .waiting(count: pendingCount) }
-
-        if let failed = activity
-            .filter({ ($0.value.failedAt.map { now.timeIntervalSince($0) < Self.failureTTL }) ?? false })
-            .max(by: { $0.value.failedAt! < $1.value.failedAt! }) {
-            return .failed(sessionID: failed.key)
+        if pendingCount > 0 {
+            let standalone = workflowsAwaitingApproval.filter { $0.parentSessionID == nil }.count
+            return .waiting(count: waitingSessionIDs.count + standalone)
         }
+
+        if let failed = recentFailures(at: now).first { return .failed(sessionID: failed) }
 
         let busy = busySessionIDs
         if let retry = busy.compactMap({ activity[$0]?.retry }).first(where: { $0.at > now }) {
