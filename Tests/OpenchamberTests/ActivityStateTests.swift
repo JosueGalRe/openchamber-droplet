@@ -250,6 +250,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     let turn = ActivityWire.turn(from: [
         ["type": "idle", "id": "m5"],
         ["type": "assistant", "id": "m4", "content": [["type": "text", "text": "Done. "], tool("c3", "running", ["command": "pnpm lint"])]],
+        ["type": "synthetic", "id": "update", "text": "Build finished"],
         ["type": "assistant", "id": "m3", "content": [["type": "reasoning", "text": "…"], tool("c1", "completed", ["filePath": "/r/a.ts"]), tool("c2", "error", ["command": "pnpm test"])]],
         ["type": "user", "id": "m2", "text": "Fix the table"],
         ["type": "assistant", "id": "m1", "content": [tool("c0", "completed", [:])]],
@@ -575,6 +576,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
 
 @Test func aTurnStreamsItsWordsAndCarriesItsContextAndPrompt() {
     var state = state(after: [
+        wire("session.inbox.enqueued", ["sessionID": "s1", "inboxID": "msg_prompt", "item": ["type": "user", "payload": ["text": "Test the build"]]]),
         wire("session.inbox.delivered", ["sessionID": "s1", "inboxID": "msg_prompt"]),
         wire("session.execution.started", ["sessionID": "s1"]),
         wire("session.text.started", ["sessionID": "s1", "assistantMessageID": "msg_a", "ordinal": 0]),
@@ -643,6 +645,19 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(activity.repeatedFailure == nil)
 }
 
+@Test func backgroundUpdatesDoNotReplaceTheUserMessageForChangesAndUndo() {
+    let state = state(after: [
+        wire("session.inbox.enqueued", ["sessionID": "s1", "inboxID": "prompt", "item": ["type": "user", "payload": ["text": "Fix the cache"]]]),
+        wire("session.inbox.delivered", ["sessionID": "s1", "inboxID": "prompt"]),
+        wire("session.execution.started", ["sessionID": "s1"]),
+        wire("session.inbox.enqueued", ["sessionID": "s1", "inboxID": "update", "item": ["type": "synthetic", "payload": ["text": "Build finished"]]]),
+        wire("session.inbox.delivered", ["sessionID": "s1", "inboxID": "update"]),
+        wire("session.execution.succeeded", ["sessionID": "s1"]),
+    ])
+    #expect(state.activity["s1"]?.promptID == "prompt")
+    #expect(state.activity["s1"]?.prompt == "Fix the cache")
+}
+
 @Test func aTurnKnowsWhatItWasAskedAndWhatItIsThinking() {
     var state = state(after: [
         // Queued while the last turn ran: its words come with the queueing, its id with the delivery.
@@ -670,9 +685,11 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     // A prompt looked up later brings its words along.
     state.apply(.promptDelivered(sessionID: "s1", messageID: "msg_n", text: "Now the tests"))
     #expect(state.activity["s1"]?.prompt == "Now the tests")
-    // One delivered without being heard queued has no words to show.
-    state.apply(.promptDelivered(sessionID: "s1", messageID: "msg_x"))
-    #expect(state.activity["s1"]?.prompt == nil)
+    // After a missed enqueue, the history supplies the verified user message.
+    state.apply(.promptDelivered(sessionID: "s2", messageID: "msg_x"))
+    #expect(state.activity["s2"]?.promptID == nil)
+    state.recover(RecoveredTurn(promptID: "msg_user", prompt: "Retry", calls: []), sessionID: "s2")
+    #expect(state.activity["s2"]?.promptID == "msg_user")
 }
 
 @Test func tokenCountsReadAtAGlance() {

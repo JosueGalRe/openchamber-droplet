@@ -749,10 +749,12 @@ struct ActivityState: Equatable, Sendable {
 
         case let .promptDelivered(id, messageID, text):
             var session = activity[id, default: SessionActivity()]
-            if session.promptID != messageID { session.clearResult() }
+            // Delivery has no type. Only a user enqueue or recovered prompt can anchor a diff or undo.
             let queued = session.queuedPrompts.removeValue(forKey: messageID)
+            guard let prompt = text ?? queued else { return }
+            if session.promptID != messageID { session.clearResult() }
             session.promptID = messageID
-            session.prompt = text ?? queued
+            session.prompt = prompt
             activity[id] = session
 
         case let .reasoningStarted(id):
@@ -1155,6 +1157,8 @@ enum ActivityWire {
                 turn.promptID = message["id"] as? String
                 turn.prompt = message["text"] as? String
                 break walk
+            case "synthetic":
+                continue
             case "assistant":
                 began = true
                 for part in (message["content"] as? [[String: Any]] ?? []).reversed() {
