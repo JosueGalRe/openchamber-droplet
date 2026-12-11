@@ -2,6 +2,15 @@ import Foundation
 import Testing
 @testable import Openchamber
 
+@Test func aPermissionWriteNeedsTheEffectiveModeForThisSession() throws {
+    let response = ["modes": ["a": "ask", "b": "auto"]]
+    #expect(try OpenChamberClient.permissionMode(in: response, sessionID: "a") == "ask")
+    #expect(try OpenChamberClient.permissionMode(in: response, sessionID: "c") == nil)
+    #expect(throws: OpenChamberError.invalidResponse) {
+        try OpenChamberClient.permissionMode(in: ["sessions": ["a": true]], sessionID: "a")
+    }
+}
+
 @Test func desktopSettingsYieldTheLocalServerAndDirectHostsOnly() throws {
     let settings: [String: Any] = [
         "desktopUiPassword": "not-for-the-droplet",

@@ -221,8 +221,8 @@ struct AutoRunRing: View {
         TimelineView(.periodic(from: .now, by: 1)) { timeline in
             let left = max(0, min(1, until.timeIntervalSince(timeline.date) / OpenchamberDroplet.autoRunLength))
             Circle()
-                .trim(from: 0, to: left)
-                .stroke(Color.yellow, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                .trim(from: 0, to: left == 0 ? 1 : left)
+                .stroke(left == 0 ? Color.orange : Color.yellow, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
         .accessibilityHidden(true)
@@ -237,7 +237,8 @@ struct AutoRunBadge: View {
     var body: some View {
         Button { droplet.endAutoRun(run) } label: {
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                Text(verbatim: "auto \(Formatting.elapsed(run.until.timeIntervalSince(timeline.date)))")
+                let left = run.until.timeIntervalSince(timeline.date)
+                Text(verbatim: left > 0 ? "auto \(Formatting.elapsed(left))" : "Restore pending")
                     .font(.system(size: 11, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(.yellow)
@@ -245,7 +246,7 @@ struct AutoRunBadge: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help("Approving everything until then. Click to ask again.")
+        .help(run.until > Date() ? "Approving everything until then. Click to ask again." : "Auto-approval may still be on. Click to retry.")
     }
 }
 
@@ -384,6 +385,12 @@ struct OpenchamberWidget: View {
     }
 
     private var status: HeaderStatus {
+        if droplet.pendingRestore != nil {
+            return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: "Auto · Restore pending", tint: .orange, shortTitle: "Auto pending")
+        }
+        if droplet.actions.values.contains(.failed) {
+            return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: "Action failed", tint: .red)
+        }
         guard droplet.tab == .sessions else {
             return HeaderStatus(symbol: "gauge.with.dots.needle.33percent", title: "Usage")
         }
@@ -912,69 +919,82 @@ private struct ApprovalView: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let permission: PendingPermission
     let context: ShelfWidgetContext
+    @State private var inspecting = false
 
     var body: some View {
         let session = droplet.state.sessions[permission.sessionID]
         let command = permission.resources.joined(separator: "\n")
-        if context.isNarrow {
-            VStack(alignment: .leading, spacing: DroppySpacing.xs) {
+        let status = droplet.actions[.permission(permission.id)]
+        let meta = [droplet.serverLabel(forSession: permission.sessionID), session?.project].compactMap { $0 }.joined(separator: " · ")
+        VStack(alignment: .leading, spacing: DroppySpacing.xsm) {
+            HStack(spacing: DroppySpacing.xsm) {
+                if !context.isNarrow { AgentMark(provider: session?.providerID ?? "", size: 16) }
                 Text(session?.title ?? "A session")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: context.isNarrow ? 14 : 13, weight: .semibold))
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(1)
-                request(command, size: 11)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: DroppySpacing.sm)
-                HStack(spacing: DroppySpacing.xsm) {
-                    Button("Allow once") { droplet.reply(to: permission, decision: "once") }
-                        .buttonStyle(wash(.accent(.orange)))
-                    Spacer(minLength: 0)
-                    Button("Reject") { droplet.reply(to: permission, decision: "reject") }
-                        .buttonStyle(wash(.neutral))
-                }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: DroppySpacing.xsm) {
-                HStack(spacing: DroppySpacing.xsm) {
-                    AgentMark(provider: session?.providerID ?? "", size: 16)
-                    Text(session?.title ?? "A session")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                    Spacer(minLength: DroppySpacing.sm)
-                    Text([droplet.serverLabel(forSession: permission.sessionID), session?.project].compactMap { $0 }.joined(separator: " · "))
+                    .layoutPriority(1)
+                Spacer(minLength: DroppySpacing.xs)
+                if !context.isNarrow || status != nil {
+                    Text(verbatim: status?.rawValue ?? meta)
                         .font(.system(size: 11))
-                        .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                        .foregroundStyle(status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
                         .lineLimit(1)
                 }
-                .contentShape(Rectangle())
-                .onTapGesture { droplet.openSession(permission.sessionID) }
-                request(command, size: 11.5)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                HStack(spacing: DroppySpacing.xsm) {
-                    Button("Allow once") { droplet.reply(to: permission, decision: "once") }
-                        .buttonStyle(wash(.accent(.orange)))
-                    Button("Always") { droplet.reply(to: permission, decision: "always") }
-                        .buttonStyle(wash(.neutral))
-                    Button("Let it run 15m") { droplet.letRun(permission) }
-                        .buttonStyle(wash(.neutral))
-                        .help("Allow this, and everything it asks for the next 15 minutes")
-                    Spacer(minLength: 0)
-                    if droplet.state.pendingCount > 1 {
-                        Text(verbatim: "+\(droplet.state.pendingCount - 1)")
-                            .font(.system(size: 11, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
-                    }
-                    Button("Reject") { droplet.reply(to: permission, decision: "reject") }
-                        .buttonStyle(wash(.neutral))
-                }
             }
-            .padding(DroppySpacing.smd)
-            .background(AdaptiveColors.notchSurfaceCardFill, in: RoundedRectangle(cornerRadius: DroppyRadius.medium, style: .continuous))
+            .contentShape(Rectangle())
+            .onTapGesture { droplet.openSession(permission.sessionID) }
+            if context.isNarrow {
+                Text(verbatim: meta)
+                    .font(.system(size: 11))
+                    .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                    .lineLimit(1)
+            }
+            if droplet.presenting {
+                HiddenWhilePresenting()
+            } else {
+                request(command, size: context.isNarrow ? 11 : 11.5)
+                    .lineLimit(2)
+                    .hoverCard(droplet: droplet, isPresented: $inspecting) {
+                        ScrollView {
+                            Text(verbatim: command)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(width: min(420, max(300, context.availableSize.width)), height: context.availableSize.height)
+                        .padding(DroppySpacing.md)
+                    }
+            }
+            if context.isNarrow { Spacer(minLength: 0) }
+            HStack(spacing: DroppySpacing.xsm) {
+                Button("Allow once") { droplet.reply(to: permission, decision: "once") }
+                    .buttonStyle(wash(.accent(.orange)))
+                DroppyKitLiquidMenuButton(title: "More permission options", items: {
+                    [
+                        DropletLiquidMenuItem(title: "Let it run for 15 minutes", systemImage: "timer",
+                                              isEnabled: droplet.autoRuns[permission.sessionID] == nil) { droplet.letRun(permission) },
+                        DropletLiquidMenuItem(title: "Always allow", systemImage: "checkmark.circle") {
+                            droplet.reply(to: permission, decision: "always")
+                        },
+                    ]
+                }) {
+                    DroppyKitLiquidMenuCircleTrigger(systemImage: "ellipsis", diameter: DroppyWashSize.row,
+                                                      usesAdaptiveForegrounds: context.usesAdaptiveForegrounds)
+                }
+                .accessibilityLabel("More permission options")
+                Spacer(minLength: 0)
+                Button("Reject") { droplet.reply(to: permission, decision: "reject") }
+                    .buttonStyle(wash(.neutral))
+            }
+            .disabled(status == .sending)
+        }
+        .padding(context.isNarrow ? 0 : DroppySpacing.smd)
+        .background {
+            if !context.isNarrow {
+                RoundedRectangle(cornerRadius: DroppyRadius.medium, style: .continuous).fill(AdaptiveColors.notchSurfaceCardFill)
+            }
         }
     }
 
@@ -988,11 +1008,10 @@ private struct ApprovalView: View {
     /// **Run** `swift build`: the verb in the waiting orange, then what it acts on.
     private func request(_ command: String, size: CGFloat) -> Text {
         let verb = Formatting.permissionVerb(permission.action)
-        let shown = droplet.presenting && !command.isEmpty ? "hidden while presenting" : command
         return Text(verbatim: verb.prefix(1).uppercased() + verb.dropFirst())
             .font(.system(size: size + 0.5, weight: .semibold))
             .foregroundStyle(.orange)
-            + Text(verbatim: shown.isEmpty ? "" : "  " + shown)
+            + Text(verbatim: command.isEmpty ? "" : "  " + command)
             .font(.system(size: size, design: .monospaced))
             .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
     }
@@ -1007,20 +1026,31 @@ private struct FormView: View {
     var body: some View {
         let session = droplet.state.sessions[form.sessionID]
         VStack(alignment: .leading, spacing: DroppySpacing.xs) {
-            Text(Formatting.inlineMarkdown(form.title))
-                .font(.system(size: context.isNarrow ? 14 : 15, weight: .semibold))
-                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                .lineLimit(2)
+            if droplet.presenting {
+                HiddenWhilePresenting()
+            } else {
+                Text(Formatting.inlineMarkdown(form.title))
+                    .font(.system(size: context.isNarrow ? 14 : 15, weight: .semibold))
+                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                    .lineLimit(2)
+            }
             Text(session.map { "\($0.title) · \($0.project)" } ?? "A session asks")
                 .font(.system(size: 12))
                 .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                 .lineLimit(1)
             Spacer(minLength: DroppySpacing.sm)
-            NoticeActions(actions: OpenchamberDroplet.answers(
-                to: form,
-                pick: { droplet.answer(form, with: $0) },
-                openChamber: { droplet.openSession(form.sessionID) }
-            ), wash: context)
+            if droplet.presenting {
+                Button("Open in OpenChamber") { droplet.openSession(form.sessionID) }
+                    .buttonStyle(DroppyWashPillButtonStyle(height: context.washControlSize, tone: .neutral,
+                                                          usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+            } else {
+                NoticeActions(actions: OpenchamberDroplet.answers(
+                    to: form,
+                    pick: { droplet.answer(form, with: $0) },
+                    openChamber: { droplet.openSession(form.sessionID) }
+                ), wash: context)
+                .disabled(droplet.actions[.form(form.id)] == .sending)
+            }
         }
     }
 }
@@ -1196,6 +1226,7 @@ private struct WorkflowApproval: View {
                 NoticeAction(title: "Approve", role: .accent) { droplet.decide(run, approve: true) },
                 NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
             ], wash: context)
+            .disabled(droplet.actions[.workflow(run.id)] == .sending)
         }
     }
 }
@@ -1215,7 +1246,7 @@ private struct LeadLine: View {
             (Text(droplet.state.sessions[ask.sessionID]?.title ?? "A lead")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                + Text(verbatim: "  ") + Text(Formatting.inlineMarkdown(ask.title))
+                + Text(verbatim: "  ") + Text(Formatting.inlineMarkdown(droplet.presenting ? "Question hidden" : ask.title))
                 .font(.system(size: 12))
                 .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
             Spacer(minLength: DroppySpacing.sm)
@@ -1810,8 +1841,10 @@ struct SessionFocus: View {
                 }
                 ElapsedText(since: activity.busySince, size: 13)
                 if activity.isBusy {
-                    Button("Stop") { droplet.interrupt(sessionID: id) }
+                    let stop = droplet.actions[.stop(id)]
+                    Button(stop == .failed ? "Retry stop" : stop == .sending ? "Stopping…" : "Stop") { droplet.interrupt(sessionID: id) }
                         .buttonStyle(DroppyQuietButtonStyle(size: .small, destructive: true))
+                        .disabled(stop == .sending)
                 }
                 Button { droplet.openSession(id) } label: {
                     Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
@@ -1871,9 +1904,13 @@ struct SessionFocus: View {
                 Spacer(minLength: DroppySpacing.sm)
                 // A finished turn takes a quick reply here; the rest is OpenChamber's.
                 if !activity.isBusy {
+                    if let status = droplet.actions[.message(id)] {
+                        Text(status.rawValue).font(.system(size: 12)).foregroundStyle(status == .failed ? Color.red : .secondary)
+                    }
                     ForEach(Array(droplet.quickReplies.prefix(2).enumerated()), id: \.offset) { _, text in
                         Button(text) { droplet.send(text, to: id) }
                             .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                            .disabled(droplet.actions[.message(id)] == .sending)
                     }
                 }
                 Button("Reply in OpenChamber") { droplet.openSession(id) }
@@ -2149,6 +2186,8 @@ struct NoticeAction {
 struct NoticeCard: View {
     enum Style { case text, code, question }
 
+    @ObservedObject var droplet: OpenchamberDroplet
+    var action: OpenchamberDroplet.Action? = nil
     let provider: String
     let symbol: String
     let tint: Color
@@ -2159,15 +2198,15 @@ struct NoticeCard: View {
     var diff: TurnDiff? = nil
     let detail: String?
     let style: Style
-    /// Presentation mode: the command, message or error stays off the notch.
-    var hidesDetail = false
     var actions: [NoticeAction] = []
+    var permission: PendingPermission? = nil
     /// Set when the turn can be undone: a ↺ beside the ↗.
     var onUndo: (@MainActor () -> Void)? = nil
     /// Nil when there is no session to open.
     let onOpen: (@MainActor () -> Void)?
 
     var body: some View {
+        let feedback = action.flatMap { droplet.actions[$0] }
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             HStack(spacing: DroppySpacing.smd) {
                 ZStack(alignment: .bottomTrailing) {
@@ -2185,7 +2224,7 @@ struct NoticeCard: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                         .lineLimit(1)
-                    (Text(verbatim: status).fontWeight(.semibold).foregroundStyle(tint)
+                    (Text(verbatim: feedback?.rawValue ?? status).fontWeight(.semibold).foregroundStyle(feedback == .failed ? .red : tint)
                         + diffText
                         + Text(verbatim: meta.isEmpty ? "" : " · \(meta)").foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
                         .font(.system(size: 11))
@@ -2210,7 +2249,7 @@ struct NoticeCard: View {
                     .accessibilityLabel("Open in OpenChamber")
                 }
             }
-            if hidesDetail, detail != nil {
+            if droplet.presenting, detail != nil {
                 HiddenWhilePresenting()
             } else if let detail {
                 // A command or an error is shown as is: its backticks and asterisks are its own.
@@ -2223,7 +2262,22 @@ struct NoticeCard: View {
             }
             if !actions.isEmpty {
                 Spacer(minLength: 0)
-                NoticeActions(actions: actions)
+                if droplet.presenting, style == .question, let onOpen {
+                    Button("Open in OpenChamber", action: onOpen)
+                        .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                } else {
+                    HStack(spacing: DroppySpacing.xsm) {
+                        NoticeActions(actions: actions)
+                        if let permission, droplet.autoRuns[permission.sessionID] == nil {
+                            DropletOptionsButton("More permission options") {
+                                [DropletLiquidMenuItem(title: "Let it run for 15 minutes", systemImage: "timer") {
+                                    droplet.letRun(permission)
+                                }]
+                            }
+                        }
+                    }
+                    .disabled(feedback == .sending)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2290,10 +2344,14 @@ struct VoiceCard: View {
                 .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            Text(verbatim: heard.isEmpty ? prompt : Formatting.tail(heard, limit: 140))
-                .font(.system(size: 13))
-                .foregroundStyle(heard.isEmpty ? AdaptiveColors.notchSurfaceTertiaryText : AdaptiveColors.notchSurfacePrimaryText)
-                .lineLimit(2)
+            if droplet.presenting {
+                HiddenWhilePresenting()
+            } else {
+                Text(verbatim: heard.isEmpty ? prompt : Formatting.tail(heard, limit: 140))
+                    .font(.system(size: 13))
+                    .foregroundStyle(heard.isEmpty ? AdaptiveColors.notchSurfaceTertiaryText : AdaptiveColors.notchSurfacePrimaryText)
+                    .lineLimit(2)
+            }
             Spacer(minLength: 0)
             NoticeActions(actions: [
                 NoticeAction(title: "Send", role: .accent) { droplet.sendVoice() },
@@ -2307,7 +2365,7 @@ struct VoiceCard: View {
 /// Everything that happened while you were away, a row a session, and the
 /// one thing worth doing first.
 struct AwayCard: View {
-    let droplet: OpenchamberDroplet
+    @ObservedObject var droplet: OpenchamberDroplet
     let minutes: Int
     let ended: [OpenchamberDroplet.AwayEntry]
     let waiting: [String]

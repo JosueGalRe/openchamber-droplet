@@ -53,7 +53,8 @@ requests answered and lines changed.
 
 When an agent asks for permission, a card drops from the notch with the exact command.
 Allow it once or reject it and keep working. The card stays until you answer, and the
-widget keeps every pending request, with **Always** for the ones you trust.
+widget keeps every pending request. Hover the command to read it in full. **…**
+offers temporary approval and, in the widget only, **Always allow**.
 
 <p align="center">
   <img src="docs/images/permission.png" width="680" alt="The shelf widget with a pending request on top: Allow once, Always and Reject, and the other running session below">
@@ -75,7 +76,9 @@ A finished or failed turn's card has one-click replies (*Commit it*, *Run the te
 *Continue*, your own in settings) and, when the turn changed files, an undo that asks first
 and can be brought back until the session's next message. A permission card can **Let it
 run 15m**: the session's requests are approved for a quarter of an hour, a yellow ring
-counts it down beside the notch, and then it asks again. Bind **Talk to the OpenChamber
+counts it down beside the notch. If the server goes offline, **Restore pending** stays
+visible until the server confirms the previous mode. The droplet retries automatically.
+Bind **Talk to the OpenChamber
 session that needs you**, press it, speak, press it again: the words go to the session. Drop
 files on a session to hand them over.
 
@@ -86,7 +89,8 @@ three times gets a yellow card with Stop. Come back from a locked or sleeping sc
 minutes away, to one card of what finished and what waits on you, a headline a turn. If you
 turn it on, copying a stack trace or a compiler error offers to send it to the session it
 belongs to; nothing leaves until you press Send. **Hide commands and messages** keeps them
-off the notch while you share your screen, from settings or a shortcut.
+off the notch while you share your screen, including questions, answer options and
+dictated words. Turn it on in settings or with a shortcut.
 
 ### Plan usage at a glance
 

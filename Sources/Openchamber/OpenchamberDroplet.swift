@@ -93,6 +93,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var stuck: [String: StuckReason] = [:]
     /// Sessions let run without asking, until when.
     @Published private(set) var autoRuns: [String: AutoRun] = [:]
+    @Published private(set) var actions: [Action: ActionStatus] = [:]
     @Published private(set) var voice: VoiceState = .idle
     /// Commands, messages and errors stay off the notch while this is on.
     @Published private(set) var presenting = false
@@ -118,7 +119,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let sessionID: String
         let serverID: String
         let directory: String
-        let until: Date
+        var until: Date
         let restore: String
     }
 
@@ -170,6 +171,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// Sessions whose stuck card was waved off for the rest of their turn.
     private var stuckSnoozed: Set<String> = []
     private var autoRunTasks: [String: Task<Void, Never>] = [:]
+    private var actionTasks: [Action: Task<Void, Never>] = [:]
     private var voiceCapture: VoiceCapture?
     private var awayWatcher: AwayWatcher?
     private var clipboardWatcher: ClipboardWatcher?
@@ -226,7 +228,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         // A session let run must not stay on auto because Droppy quit: hand
         // each back its mode while the clients are still here; the stored
         // runs cover a crash.
-        for run in autoRuns.values { endAutoRun(run) }
+        actionTasks.values.forEach { $0.cancel() }
+        actionTasks = [:]
+        actions = [:]
+        autoRunTasks.values.forEach { $0.cancel() }
+        autoRunTasks = [:]
+        for run in autoRuns.values { endAutoRun(run, quitting: true) }
         stopFeeds()
         serverPoll?.cancel()
         serverPoll = nil
@@ -239,8 +246,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         awayWatcher = nil
         clipboardWatcher?.stop()
         clipboardWatcher = nil
-        autoRunTasks.values.forEach { $0.cancel() }
-        autoRunTasks = [:]
         for id in announcedPermissions { host?.hud.dismiss(id: hudID(id)) }
         for id in announcedForms { host?.hud.dismiss(id: formHUDID(id)) }
         for id in announcedStuck { host?.hud.dismiss(id: stuckHUDID(id)) }
@@ -831,40 +836,63 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     // MARK: Actions
 
-    func reply(to permission: PendingPermission, decision: String) {
-        guard let serverID = serverID(forSession: permission.sessionID), let client = clients[serverID] else { return }
-        Task {
+    enum Action: Hashable {
+        case permission(String), form(String), workflow(String), stop(String), message(String)
+    }
+
+    enum ActionStatus: String {
+        case sending = "Sending…"
+        case failed = "Failed · Try again"
+    }
+
+    /// A request can be answered from the shelf, its HUD or a shortcut.
+    private func perform(_ action: Action, on serverID: String?, closing hud: String? = nil,
+                         work: @escaping @MainActor (OpenChamberClient, String) async throws -> Void) {
+        guard actions[action] != .sending else { return }
+        actionTasks[action]?.cancel()
+        actions[action] = .sending
+        actionTasks[action] = Task {
+            defer { if !Task.isCancelled { actionTasks[action] = nil } }
             do {
-                try await client.reply(to: permission, decision: decision)
-                // The `permission.replied` event settles it too; this is so the
-                // card goes the moment the click lands.
-                apply(.permissionSettled(sessionID: permission.sessionID, requestID: permission.id), from: serverID)
+                guard let serverID, let client = clients[serverID] else { throw OpenChamberError.silent }
+                try Task.checkCancellation()
+                try await work(client, serverID)
+                guard !Task.isCancelled else { return }
+                actions[action] = nil
+                if let hud { host?.hud.dismiss(id: hud) }
                 host?.feedback.play(.success)
             } catch {
-                host?.log.error("permission reply failed: \(error.localizedDescription)")
+                guard !Task.isCancelled else { return }
+                actions[action] = .failed
+                host?.log.error("action failed: \(error.localizedDescription)")
                 host?.feedback.play(.failure)
+                try? await Task.sleep(for: .seconds(8))
+                if !Task.isCancelled { actions[action] = nil }
             }
         }
     }
 
+    func reply(to permission: PendingPermission, decision: String) {
+        guard state.permissions.contains(permission) else { return }
+        perform(.permission(permission.id), on: serverID(forSession: permission.sessionID)) { client, serverID in
+            try await client.reply(to: permission, decision: decision)
+            self.apply(.permissionSettled(sessionID: permission.sessionID, requestID: permission.id), from: serverID)
+        }
+    }
+
     func interrupt(sessionID: String) {
-        guard let serverID = serverID(forSession: sessionID), let client = clients[serverID] else { return }
         let directory = state.sessions[sessionID]?.directory
-        Task { try? await client.interrupt(sessionID: sessionID, directory: directory) }
+        perform(.stop(sessionID), on: serverID(forSession: sessionID), closing: stuckHUDID(sessionID)) { client, _ in
+            try await client.interrupt(sessionID: sessionID, directory: directory)
+        }
     }
 
     /// Answers a one-pick form with one of its options.
     func answer(_ form: PendingForm, with option: FormChoice.Option) {
-        guard let choice = form.choice, let serverID = serverID(forSession: form.sessionID), let client = clients[serverID] else { return }
-        Task {
-            do {
-                try await client.answer(form, key: choice.key, value: option.value)
-                apply(.formSettled(sessionID: form.sessionID, formID: form.id), from: serverID)
-                host?.feedback.play(.success)
-            } catch {
-                host?.log.error("form reply failed: \(error.localizedDescription)")
-                host?.feedback.play(.failure)
-            }
+        guard let choice = form.choice, state.forms.contains(form) else { return }
+        perform(.form(form.id), on: serverID(forSession: form.sessionID)) { client, serverID in
+            try await client.answer(form, key: choice.key, value: option.value)
+            self.apply(.formSettled(sessionID: form.sessionID, formID: form.id), from: serverID)
         }
     }
 
@@ -978,21 +1006,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     /// Sends a session a message; one that is busy gets it when its turn ends.
-    func send(_ text: String, to id: String, files: [URL] = []) {
-        guard let serverID = serverID(forSession: id), let client = clients[serverID] else {
-            host?.feedback.play(.failure)
-            return
-        }
+    func send(_ text: String, to id: String, files: [URL] = [], closing hud: String? = nil) {
         let queue = state.activity[id]?.isBusy == true
         let directory = state.sessions[id]?.directory
-        Task {
-            do {
-                try await client.prompt(sessionID: id, text: text, files: files, queue: queue, directory: directory)
-                host?.feedback.play(.success)
-            } catch {
-                host?.log.error("message to a session failed: \(error.localizedDescription)")
-                host?.feedback.play(.failure)
-            }
+        perform(.message(id), on: serverID(forSession: id), closing: hud) { client, _ in
+            try await client.prompt(sessionID: id, text: text, files: files, queue: queue, directory: directory)
         }
     }
 
@@ -1042,12 +1060,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 ) {
                     NoticeStrip(motion: .still, symbol: "arrow.uturn.backward", label: "Undone", tint: AdaptiveColors.notchSurfacePrimaryText)
                 } expanded: { [weak self] in
-                    NoticeCard(
+                    self.map { droplet in NoticeCard(
+                        droplet: droplet,
                         provider: session.providerID ?? "", symbol: "arrow.uturn.backward", tint: AdaptiveColors.notchSurfacePrimaryText,
                         title: session.title, status: "Turn undone", meta: session.project, detail: nil, style: .text,
                         actions: [NoticeAction(title: "Bring it back", role: .quiet) { self?.bringBack(id) }],
                         onOpen: { self?.openSession(id) }
-                    )
+                    ) }
                 })
             } catch {
                 self?.host?.log.error("undo failed: \(error.localizedDescription)")
@@ -1079,34 +1098,60 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// ones for a quarter of an hour, then hands it back the mode it had.
     func letRun(_ permission: PendingPermission) {
         let id = permission.sessionID
-        guard let serverID = serverID(forSession: id), let client = clients[serverID] else { return }
+        guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
         let directory = state.sessions[id]?.directory ?? permission.directory ?? ""
-        reply(to: permission, decision: "once")
-        Task {
+        perform(.permission(permission.id), on: serverID(forSession: id)) { [self] client, serverID in
+            let previous = try await client.autoAcceptMode(sessionID: id)
+            guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
+            try await client.reply(to: permission, decision: "once")
+            try Task.checkCancellation()
+            apply(.permissionSettled(sessionID: id, requestID: permission.id), from: serverID)
+            guard autoRuns[id] == nil else { return }
+            // Persist before the PUT: a lost response need not mean the write failed.
+            let run = AutoRun(sessionID: id, serverID: serverID, directory: directory,
+                              until: Date().addingTimeInterval(Self.autoRunLength), restore: previous == "safety" ? "safety" : "ask")
+            autoRuns[id] = run
+            saveAutoRuns()
             do {
-                var previous = autoRuns[id]?.restore
-                if previous == nil { previous = try await client.autoAcceptMode(sessionID: id) ?? "ask" }
                 try await client.setAutoAccept(sessionID: id, mode: "auto", directory: directory)
-                let run = AutoRun(sessionID: id, serverID: serverID, directory: directory,
-                                  until: Date().addingTimeInterval(Self.autoRunLength), restore: previous == "auto" ? "ask" : previous ?? "ask")
-                autoRuns[id] = run
-                saveAutoRuns()
-                scheduleEnd(of: run)
+                if autoRuns[id] == run { scheduleEnd(of: run) }
             } catch {
-                host?.log.error("letting a session run failed: \(error.localizedDescription)")
-                host?.feedback.play(.failure)
+                endAutoRun(run)
+                throw error
             }
         }
     }
 
-    /// Ends a run now, from the badge or because its time is up.
-    func endAutoRun(_ run: AutoRun) {
-        autoRunTasks[run.sessionID]?.cancel()
-        autoRunTasks[run.sessionID] = nil
-        autoRuns[run.sessionID] = nil
+    var pendingRestore: AutoRun? {
+        autoRuns.values.filter { $0.until <= Date() }.min { $0.until < $1.until }
+    }
+
+    /// Persist an early stop too, so a relaunch never grants the remaining time.
+    func endAutoRun(_ run: AutoRun, quitting: Bool = false) {
+        let id = run.sessionID
+        guard autoRuns[id] == run else { return }
+        var due = run
+        due.until = min(run.until, Date())
+        autoRuns[id] = due
         saveAutoRuns()
-        guard let client = clients[run.serverID] else { return }
-        Task { try? await client.setAutoAccept(sessionID: run.sessionID, mode: run.restore, directory: run.directory) }
+        autoRunTasks[id]?.cancel()
+        let client = clients[run.serverID]
+        let preferences = host?.preferences
+        autoRunTasks[id] = Task { [weak self] in
+            do {
+                guard let client else { throw OpenChamberError.silent }
+                try await client.setAutoAccept(sessionID: id, mode: run.restore, directory: run.directory)
+            } catch {
+                guard !Task.isCancelled, !quitting, let self, autoRuns[id] == due else { return }
+                host?.log.error("auto-approval restore pending: \(error.localizedDescription)")
+                scheduleEnd(of: due, retry: true)
+                return
+            }
+            guard !Task.isCancelled, let self, autoRuns[id] == due else { return }
+            autoRunTasks[id] = nil
+            autoRuns[id] = nil
+            preferences?.setValue(Array(autoRuns.values), forKey: "autoRuns")
+        }
     }
 
     /// Runs a crash or a quit left behind: each ends when it was due, the
@@ -1114,17 +1159,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private func resumeAutoRuns() {
         let stored = host?.preferences.value(forKey: "autoRuns", default: [AutoRun]()) ?? []
         autoRuns = Dictionary(stored.map { ($0.sessionID, $0) }) { _, latest in latest }
-        autoRuns.values.forEach(scheduleEnd(of:))
+        for run in autoRuns.values { scheduleEnd(of: run) }
     }
 
-    private func scheduleEnd(of run: AutoRun) {
+    private func scheduleEnd(of run: AutoRun, retry: Bool = false) {
         autoRunTasks[run.sessionID]?.cancel()
         autoRunTasks[run.sessionID] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(max(0, run.until.timeIntervalSinceNow)))
-            // The server may still be connecting after a relaunch.
-            for _ in 0..<60 where !Task.isCancelled && self?.clients[run.serverID] == nil {
-                try? await Task.sleep(for: .seconds(2))
-            }
+            try? await Task.sleep(for: .seconds(retry ? 30 : max(0, run.until.timeIntervalSinceNow)))
             guard !Task.isCancelled, let self, autoRuns[run.sessionID] == run else { return }
             endAutoRun(run)
         }
@@ -1191,18 +1232,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         ) {
             NoticeStrip(motion: .still, symbol: symbol, label: "Stuck?", tint: .yellow)
         } expanded: { [weak self] in
-            NoticeCard(
+            self.map { droplet in NoticeCard(
+                droplet: droplet, action: .stop(id),
                 provider: session?.providerID ?? "", symbol: symbol, tint: .yellow, title: session?.title ?? "A session",
-                status: status, meta: meta, detail: detail, style: .code, hidesDetail: self?.presenting ?? false,
+                status: status, meta: meta, detail: detail, style: .code,
                 actions: [
-                    NoticeAction(title: "Stop", role: .destructive) {
-                        self?.interrupt(sessionID: id)
-                        self?.host?.hud.dismiss(id: self?.stuckHUDID(id) ?? "")
-                    },
+                    NoticeAction(title: "Stop", role: .destructive) { self?.interrupt(sessionID: id) },
                     NoticeAction(title: keep, role: .quiet) { self?.snoozeStuck(id) },
                 ],
                 onOpen: { self?.openSession(id) }
-            )
+            ) }
         })
     }
 
@@ -1382,18 +1421,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         ) {
             NoticeStrip(motion: .still, symbol: "doc.on.clipboard", label: "Error", tint: .red)
         } expanded: { [weak self] in
-            NoticeCard(
+            self.map { droplet in NoticeCard(
+                droplet: droplet, action: .message(target),
                 provider: session.providerID ?? "", symbol: "doc.on.clipboard", tint: AdaptiveColors.notchSurfacePrimaryText,
                 title: "Send to \(session.title)?", status: "", meta: meta, detail: excerpt, style: .code,
                 actions: [
                     NoticeAction(title: "Send", role: .accent) {
-                        self?.send("I copied this error:\n\n```\n\(text.prefix(8_000))\n```", to: target)
-                        self?.host?.hud.dismiss(id: Self.clipboardHUDID)
+                        self?.send("I copied this error:\n\n```\n\(text.prefix(8_000))\n```", to: target, closing: Self.clipboardHUDID)
                     },
                     NoticeAction(title: "Not now", role: .quiet) { self?.host?.hud.dismiss(id: Self.clipboardHUDID) },
                 ],
                 onOpen: { self?.openSession(target) }
-            )
+            ) }
         })
     }
 
@@ -1536,25 +1575,25 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 id: hudID(permission.id),
                 duration: nil,
                 priority: .high,
-                accessibilityLabel: "\(session?.title ?? "A session") asks to \(verb) \(command)",
+                accessibilityLabel: "\(session?.title ?? "A session") asks to \(verb)",
                 isExpanded: true,
                 expandedContentHeight: 104
             ) {
                 PermissionStrip(action: permission.action)
             } expanded: { [weak self] in
                 // The host keeps these builders, so they hold the droplet weakly.
-                NoticeCard(
+                self.map { droplet in NoticeCard(
+                    droplet: droplet, action: .permission(permission.id),
                     provider: session?.providerID ?? "", symbol: "hand.raised.fill", tint: .orange,
                     title: session?.title ?? "A session", status: "Wants to \(verb)", meta: meta,
                     detail: command.isEmpty ? permission.action : command, style: .code,
-                    hidesDetail: self?.presenting ?? false,
                     actions: [
                         NoticeAction(title: "Allow once", role: .accent) { self?.reply(to: permission, decision: "once") },
-                        NoticeAction(title: "Let it run 15m", role: .quiet) { self?.letRun(permission) },
                         NoticeAction(title: "Reject", role: .destructive) { self?.reply(to: permission, decision: "reject") },
                     ],
+                    permission: permission,
                     onOpen: { self?.openSession(permission.sessionID) }
-                )
+                ) }
             }
             _ = host.hud.present(request)
         }
@@ -1594,13 +1633,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             ) {
                 NoticeStrip(motion: .failed, symbol: "exclamationmark.triangle.fill", label: "Failed", tint: .red)
             } expanded: { [weak self] in
-                NoticeCard(
+                self.map { droplet in NoticeCard(
+                    droplet: droplet, action: .message(id),
                     provider: session.providerID ?? "", symbol: "exclamationmark", tint: .red, title: session.title,
                     status: ["Failed", turn.map { "after \(Formatting.elapsed($0))" }].compactMap { $0 }.joined(separator: " "),
                     meta: place.joined(separator: " · "), detail: error ?? "The turn failed.", style: .code,
-                    hidesDetail: self?.presenting ?? false,
-                    actions: self?.replyActions(replies, to: id, closing: Self.failedHUDID) ?? [], onOpen: open
-                )
+                    actions: droplet.replyActions(replies, to: id, closing: Self.failedHUDID), onOpen: open
+                ) }
             })
             return
         }
@@ -1649,8 +1688,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         var undo: (@MainActor () -> Void)?
         if undoable { undo = { [weak self] in self?.undoTurn(id) } }
         return NoticeCard(
+            droplet: self, action: .message(id),
             provider: session.providerID ?? "", symbol: "checkmark", tint: .green, title: session.title,
-            status: status, meta: meta, diff: diff, detail: last, style: .text, hidesDetail: presenting,
+            status: status, meta: meta, diff: diff, detail: last, style: .text,
             actions: replyActions(replies, to: id, closing: Self.doneHUDID), onUndo: undo, onOpen: open
         )
     }
@@ -1659,8 +1699,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     func replyActions(_ texts: [String], to id: String, closing hud: String) -> [NoticeAction] {
         texts.enumerated().map { index, text in
             NoticeAction(title: text, role: index == 0 ? .accent : .quiet) { [weak self] in
-                self?.send(text, to: id)
-                self?.host?.hud.dismiss(id: hud)
+                self?.send(text, to: id, closing: hud)
             }
         }
     }
@@ -1695,18 +1734,19 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 .compactMap { $0 }.joined(separator: " · ")
             _ = host.hud.present(DropletHUDRequest(
                 id: formHUDID(form.id), duration: nil, priority: .high,
-                accessibilityLabel: "\(session?.title ?? "A session") asks: \(form.title)", isExpanded: true, expandedContentHeight: 104
+                accessibilityLabel: "\(session?.title ?? "A session") asks a question", isExpanded: true, expandedContentHeight: 104
             ) {
                 NoticeStrip(motion: .waiting, symbol: "questionmark.bubble.fill", label: "Question", tint: .orange)
             } expanded: { [weak self] in
-                NoticeCard(
+                self.map { droplet in NoticeCard(
+                    droplet: droplet, action: .form(form.id),
                     provider: session?.providerID ?? "", symbol: "questionmark", tint: .orange,
                     title: session?.title ?? "A session", status: "Asks", meta: meta, detail: form.title, style: .question,
                     actions: Self.answers(to: form,
                                           pick: { self?.answer(form, with: $0) },
                                           openChamber: { self?.openSession(form.sessionID) }),
                     onOpen: { self?.openSession(form.sessionID) }
-                )
+                ) }
             })
         }
     }
@@ -1753,7 +1793,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             ) {
                 NoticeStrip(motion: .waiting, symbol: "square.stack.3d.up.fill", label: "Workflow", tint: .orange)
             } expanded: { [weak self] in
-                NoticeCard(
+                self.map { droplet in NoticeCard(
+                    droplet: droplet, action: .workflow(run.id),
                     provider: session?.providerID ?? "", symbol: "square.stack.3d.up.fill", tint: .orange,
                     title: run.name, status: "Wants to run", meta: meta,
                     detail: Formatting.workflowPlan(run), style: .text,
@@ -1762,22 +1803,15 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                         NoticeAction(title: "Decline", role: .quiet) { self?.decide(run, approve: false) },
                     ],
                     onOpen: { if let id = run.parentSessionID { self?.openSession(id) } }
-                )
+                ) }
             })
         }
     }
 
     func decide(_ run: WorkflowRun, approve: Bool) {
-        guard let serverID = servers.first(where: { serverStates[$0.id]?.activity.workflows[run.id] != nil })?.id,
-              let client = clients[serverID] else { return }
-        Task {
-            do {
-                try await client.workflow(run.id, approve ? "approve" : "decline")
-                host?.feedback.play(.success)
-            } catch {
-                host?.log.error("workflow \(approve ? "approval" : "decline") failed: \(error.localizedDescription)")
-                host?.feedback.play(.failure)
-            }
+        let serverID = servers.first { serverStates[$0.id]?.activity.workflows[run.id]?.state == .awaitingApproval }?.id
+        perform(.workflow(run.id), on: serverID) { client, _ in
+            try await client.workflow(run.id, approve ? "approve" : "decline")
         }
     }
 
@@ -1884,10 +1918,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         ) {
             NoticeStrip(motion: .still, symbol: symbol, label: strip, tint: tint)
         } expanded: { [weak self] in
-            NoticeCard(
+            self.map { droplet in NoticeCard(
+                droplet: droplet,
                 provider: session?.providerID ?? "", symbol: symbol, tint: tint, title: title, status: status,
-                meta: meta, detail: detail, style: .text, hidesDetail: self?.presenting ?? false, onOpen: open
-            )
+                meta: meta, detail: detail, style: .text, onOpen: open
+            ) }
         })
     }
 

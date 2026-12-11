@@ -632,13 +632,21 @@ actor OpenChamberClient {
     /// The permission mode OpenChamber holds for a session: `ask`, `safety` or
     /// `auto`, nil when none was set and it follows its parent or `ask`.
     func autoAcceptMode(sessionID: String) async throws -> String? {
-        let body = try await json("GET", "api/permission-auto-accept") as? [String: Any]
-        return (body?["modes"] as? [String: String])?[sessionID]
+        try Self.permissionMode(in: await json("GET", "api/permission-auto-accept"), sessionID: sessionID)
     }
 
     func setAutoAccept(sessionID: String, mode: String, directory: String?) async throws {
-        _ = try await json("PUT", "api/permission-auto-accept/sessions/\(sessionID.urlPathEncoded)",
-                           body: ["mode": mode, "directory": directory ?? ""])
+        let result = try await json("PUT", "api/permission-auto-accept/sessions/\(sessionID.urlPathEncoded)",
+                                    body: ["mode": mode, "directory": directory ?? ""])
+        // A policy can override the requested mode even on a successful PUT.
+        guard try Self.permissionMode(in: result, sessionID: sessionID) == mode else { throw OpenChamberError.invalidResponse }
+    }
+
+    static func permissionMode(in response: Any?, sessionID: String) throws -> String? {
+        guard let modes = (response as? [String: Any])?["modes"] as? [String: String] else { throw OpenChamberError.invalidResponse }
+        guard let mode = modes[sessionID] else { return nil }
+        guard ["ask", "safety", "auto"].contains(mode) else { throw OpenChamberError.invalidResponse }
+        return mode
     }
 
     /// One answer from the server's small model, through a project it has open.
