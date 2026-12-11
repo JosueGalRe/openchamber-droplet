@@ -217,6 +217,19 @@ private var relay: [String: Any] { [
     #expect(TurnDiff(files: []).isEmpty)
 }
 
+@Test func diffPreviewKeepsThePathAndMarksPartialPatches() throws {
+    let patch = "@@ -1 +1 @@\n-old\n+new"
+    let change = try FileChange(["file": "Sources/app.swift", "patch": patch, "additions": 1, "deletions": 1])
+    #expect(change.path == "Sources/app.swift")
+    #expect(change.patch == patch && !change.truncated)
+    #expect(change.additions == 1 && change.deletions == 1)
+    let partial = try FileChange(["file": "other/app.swift", "patch": patch, "more": true])
+    #expect(partial.truncated)
+    let large = try FileChange(["file": "bundle", "patch": String(repeating: "x", count: 40_000)])
+    #expect(large.truncated && large.patch.count < 40_000)
+    #expect(throws: OpenChamberError.invalidResponse) { try FileChange(["patch": patch]) }
+}
+
 @Test func copiedErrorsAreTheOnesWithAStackOrADiagnostic() {
     #expect(ErrorText.looksLikeError("TypeError: Cannot read properties of undefined (reading 'id')\n    at serializeUser (src/users/serialize.ts:42:18)"))
     #expect(ErrorText.looksLikeError("Traceback (most recent call last):\n  File \"app.py\", line 3, in <module>\n    main()"))

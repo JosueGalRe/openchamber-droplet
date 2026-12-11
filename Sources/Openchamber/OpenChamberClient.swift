@@ -352,6 +352,26 @@ struct TurnDiff: Equatable, Sendable, Codable {
     }
 }
 
+/// Fetched only while reading a turn. Patches never enter the saved daily totals.
+struct FileChange: Sendable, Equatable {
+    let path: String
+    let additions: Int
+    let deletions: Int
+    let patch: String
+    let truncated: Bool
+
+    init(_ file: [String: Any]) throws {
+        guard let path = file["file"] as? String, !path.isEmpty else { throw OpenChamberError.invalidResponse }
+        self.path = path
+        additions = file["additions"] as? Int ?? 0
+        deletions = file["deletions"] as? Int ?? 0
+        let source = file["patch"] as? String ?? ""
+        let preview = source.prefix(32_768)
+        patch = String(preview)
+        truncated = preview.endIndex != source.endIndex || file["more"] as? Bool == true
+    }
+}
+
 struct QuotaWindow: Equatable, Sendable, Identifiable {
     var id: String { "\(model ?? "").\(name)" }
     /// OpenChamber's key for the window: `5h`, `7d`, `extra_usage`, …
@@ -535,9 +555,19 @@ actor OpenChamberClient {
     /// What a turn changed: `GET /api/session/:id/diff?from=` the user message
     /// that started it, which OpenCode answers with every file since.
     func turnDiff(sessionID: String, from promptID: String, directory: String?) async throws -> TurnDiff {
+        try await TurnDiff(files: diffFiles(sessionID: sessionID, from: promptID, directory: directory))
+    }
+
+    func changes(sessionID: String, from promptID: String, directory: String?) async throws -> (TurnDiff, [FileChange]) {
+        let files = try await diffFiles(sessionID: sessionID, from: promptID, directory: directory)
+        return (TurnDiff(files: files), try files.map(FileChange.init))
+    }
+
+    private func diffFiles(sessionID: String, from promptID: String, directory: String?) async throws -> [[String: Any]] {
         let body = try await json("GET", "api/session/\(sessionID.urlPathEncoded)/diff",
                                   query: [URLQueryItem(name: "from", value: promptID)], directory: directory)
-        return TurnDiff(files: (body as? [String: Any])?["data"] as? [[String: Any]] ?? [])
+        guard let files = (body as? [String: Any])?["data"] as? [[String: Any]] else { throw OpenChamberError.invalidResponse }
+        return files
     }
 
     /// The latest message the user sent the session, which its current or

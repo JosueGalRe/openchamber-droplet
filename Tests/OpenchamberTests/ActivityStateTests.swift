@@ -448,6 +448,15 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.recentSessionIDs.isEmpty)
 }
 
+@Test @MainActor func aReplyToAMissingResultIsDiscardedBeforeSending() {
+    let droplet = OpenchamberDroplet()
+    droplet.send("Commit it", to: "s1", replyingTo: t0)
+    #expect(droplet.actions.isEmpty)
+    droplet.send("What are you working on?", to: "s1")
+    #expect(droplet.actions[.message("s1")] == .sending)
+    droplet.deactivate()
+}
+
 @Test func aNewPromptOrReconnectRetiresThePreviousResultEvenWithoutAStartEvent() {
     var state = ActivityState()
     state.apply(.promptDelivered(sessionID: "s1", messageID: "old", text: "Old prompt"))

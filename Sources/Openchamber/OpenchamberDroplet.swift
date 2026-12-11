@@ -88,7 +88,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var days: [String: TodayStats] = [:]
     /// What each session's last finished turn changed, once asked.
     @Published private(set) var turnDiffs: [String: TurnDiff] = [:]
-    private var resultHUDs: [String: String] = [:]
+    private struct ResultTarget: Equatable {
+        let id: String
+        let end: Date
+    }
+    private var resultHUDs: [String: ResultTarget] = [:]
     /// The session the full-shelf view shows.
     @Published private(set) var focusedSessionID: String?
     private struct Pin: Codable {
@@ -889,11 +893,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         turnLookups.insert(id)
         let directory = state.sessions[id]?.directory
         let started = state.activity[id]?.busySince
+        let ended = state.activity[id]?.endedAt
         Task {
             defer { turnLookups.remove(id) }
             guard let turn = try? await client.turn(sessionID: id, directory: directory),
                   clients[serverID] === client, state.sessions[id] != nil,
-                  state.activity[id]?.busySince == started else { return }
+                  state.activity[id]?.busySince == started, state.activity[id]?.endedAt == ended else { return }
             serverStates[serverID]?.activity.recover(turn, sessionID: id)
             publish()
         }
@@ -1003,6 +1008,21 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     func closeFocus() {
         host?.notchSurface.dismissExpandedSurface(Self.focusSurfaceID)
+    }
+
+    func changes(for id: String, prompt: String) async throws -> [FileChange] {
+        guard !presenting, let server = serverID(forSession: id), let client = clients[server],
+              let session = state.sessions[id], let end = state.activity[id]?.endedAt,
+              state.activity[id]?.promptID == prompt else { throw OpenChamberError.silent }
+        let (diff, files) = try await client.changes(sessionID: id, from: prompt, directory: session.directory)
+        try Task.checkCancellation()
+        guard !presenting, state.activity[id]?.endedAt == end, state.activity[id]?.promptID == prompt,
+              clients[server] === client else { throw CancellationError() }
+        // Opening Changes can recover a diff that missed the notification's deadline.
+        if !diff.isEmpty, state.activity[id]?.finishedAt == end, turnDiffs[id] == nil, resultHUDs[Self.undoHUDID]?.id != id {
+            turnDiffs[id] = diff
+        }
+        return files
     }
 
     /// The project's branch, asked once per directory; `vcs.branch.updated` keeps it current.
@@ -1141,10 +1161,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     /// Sends a session a message; one that is busy gets it when its turn ends.
-    func send(_ text: String, to id: String, files: [URL] = [], closing hud: String? = nil) {
+    func send(_ text: String, to id: String, files: [URL] = [], closing hud: String? = nil, replyingTo end: Date? = nil) {
+        guard actions[.undo(id)] != .sending, actions[.restore(id)] != .sending else { return }
+        if let end {
+            guard state.activity[id]?.endedAt == end, actions[.message(id)] != .sent else { return }
+            if let hud, resultHUDs[hud] != ResultTarget(id: id, end: end) { return }
+        }
         let queue = state.activity[id]?.isBusy == true
         let directory = state.sessions[id]?.directory
-        perform(.message(id), on: serverID(forSession: id), closing: hud) { client, _ in
+        perform(.message(id), on: serverID(forSession: id), closing: hud, success: queue ? .queued : .sent) { [self] client, _ in
+            if let end, state.activity[id]?.endedAt != end { throw OpenChamberError.silent }
             try await client.prompt(sessionID: id, text: text, files: files, queue: queue, directory: directory)
         }
     }
@@ -1169,10 +1195,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// Rolls the last turn back after asking: its file changes, and its
     /// messages hidden. Reversible until the session's next message.
-    func undoTurn(_ id: String) {
-        guard let prompt = state.activity[id]?.promptID, let diff = turnDiffs[id], let session = state.sessions[id],
-              let serverID = serverID(forSession: id), let client = clients[serverID] else { return }
-        let names = diff.names
+    func undoTurn(_ id: String, endingAt end: Date?) {
+        guard let end, state.activity[id]?.finishedAt == end, actions[.message(id)] != .sending,
+              let prompt = state.activity[id]?.promptID, let diff = turnDiffs[id], let session = state.sessions[id],
+              let serverID = serverID(forSession: id) else { return }
+        let names = presenting ? [] : diff.names
         let files = names.isEmpty ? "the files it changed"
             : names.count <= 3 ? Formatting.list(names) : Formatting.list(Array(names.prefix(2)) + ["\(names.count - 2) more"])
         let lines = " +\(diff.additions) −\(diff.deletions) goes away."
@@ -1182,45 +1209,44 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             confirmTitle: "Undo",
             symbol: "arrow.uturn.backward"
         ), state.activity[id]?.promptID == prompt, turnDiffs[id] != nil else { return }
-        host?.hud.dismiss(id: Self.doneHUDID)
-        Task { [weak self] in
-            do {
-                try await client.stageRevert(sessionID: id, to: prompt, directory: session.directory)
-                guard let self else { return }
-                turnDiffs[id] = nil
-                host?.feedback.play(.success)
-                _ = host?.hud.present(DropletHUDRequest(
-                    id: Self.undoHUDID, duration: 10, accessibilityLabel: "\(session.title) undone", isExpanded: true, expandedContentHeight: 72
-                ) {
-                    NoticeStrip(motion: .still, symbol: "arrow.uturn.backward", label: "Undone", tint: AdaptiveColors.notchSurfacePrimaryText)
-                } expanded: { [weak self] in
-                    self.map { droplet in NoticeCard(
-                        droplet: droplet,
-                        provider: session.providerID ?? "", symbol: "arrow.uturn.backward", tint: AdaptiveColors.notchSurfacePrimaryText,
-                        title: session.title, status: "Turn undone", meta: session.project, detail: nil, style: .text,
-                        actions: [NoticeAction(title: "Bring it back", role: .quiet) { self?.bringBack(id) }],
-                        onOpen: { self?.openSession(id) }
-                    ) }
-                })
-            } catch {
-                self?.host?.log.error("undo failed: \(error.localizedDescription)")
-                self?.host?.feedback.play(.failure)
+        perform(.undo(id), on: serverID, success: .undone) { [self] client, _ in
+            guard state.activity[id]?.promptID == prompt, state.activity[id]?.finishedAt == end,
+                  actions[.message(id)] != .sending else { throw OpenChamberError.silent }
+            try await client.stageRevert(sessionID: id, to: prompt, directory: session.directory)
+            guard !Task.isCancelled, state.activity[id]?.promptID == prompt, state.activity[id]?.finishedAt == end else { return }
+            turnDiffs[id] = nil
+            let target = ResultTarget(id: id, end: end)
+            if resultHUDs[Self.doneHUDID] == target {
+                host?.hud.dismiss(id: Self.doneHUDID)
+                resultHUDs[Self.doneHUDID] = nil
             }
+            resultHUDs[Self.undoHUDID] = target
+            _ = host?.hud.present(DropletHUDRequest(
+                id: Self.undoHUDID, duration: 10, accessibilityLabel: "\(session.title) undone", isExpanded: true, expandedContentHeight: 72
+            ) {
+                NoticeStrip(motion: .still, symbol: "arrow.uturn.backward", label: "Undone", tint: AdaptiveColors.notchSurfacePrimaryText)
+            } expanded: { [weak self] in
+                self.map { droplet in NoticeCard(
+                    droplet: droplet, action: .restore(id),
+                    provider: session.providerID ?? "", symbol: "arrow.uturn.backward", tint: AdaptiveColors.notchSurfacePrimaryText,
+                    title: session.title, status: "Turn undone", meta: session.project, detail: nil, style: .text,
+                    actions: [NoticeAction(title: "Bring it back", role: .quiet) { self?.bringBack(target, prompt: prompt, diff: diff) }],
+                    onOpen: { self?.openSession(id) }
+                ) }
+            })
         }
     }
 
-    private func bringBack(_ id: String) {
-        guard let serverID = serverID(forSession: id), let client = clients[serverID] else { return }
+    private func bringBack(_ target: ResultTarget, prompt: String, diff: TurnDiff) {
+        guard resultHUDs[Self.undoHUDID] == target else { return }
+        let id = target.id
         let directory = state.sessions[id]?.directory
-        host?.hud.dismiss(id: Self.undoHUDID)
-        Task {
-            do {
-                try await client.clearRevert(sessionID: id, directory: directory)
-                host?.feedback.play(.success)
-            } catch {
-                host?.log.error("bringing a turn back failed: \(error.localizedDescription)")
-                host?.feedback.play(.failure)
-            }
+        perform(.restore(id), on: serverID(forSession: id), closing: Self.undoHUDID, success: .restored) { [self] client, _ in
+            guard state.activity[id]?.promptID == prompt, state.activity[id]?.finishedAt == target.end,
+                  actions[.message(id)] != .sending else { throw OpenChamberError.silent }
+            try await client.clearRevert(sessionID: id, directory: directory)
+            guard !Task.isCancelled, state.activity[id]?.promptID == prompt, state.activity[id]?.finishedAt == target.end else { return }
+            turnDiffs[id] = diff
         }
     }
 
@@ -1639,7 +1665,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let merged = ActivityState.merged(servers.compactMap { serverStates[$0.id]?.activity })
         if merged != state {
             // Invalidate actions even when only a reconnect snapshot revealed the next turn.
-            for (hud, id) in resultHUDs where merged.activity[id]?.endedAt != state.activity[id]?.endedAt {
+            for (hud, target) in resultHUDs where merged.activity[target.id]?.endedAt != target.end {
                 host?.hud.dismiss(id: hud)
                 resultHUDs[hud] = nil
             }
@@ -1778,9 +1804,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             noteWhileAway(id, title: session.title, failed: outcome == .failed, text: outcome == .failed ? error : last, directory: session.directory)
         }
         if outcome == .failed {
-            guard showsCard, showsFailureCards else { return }
+            guard showsCard, showsFailureCards, let end = state.activity[id]?.failedAt else { return }
             let replies = quickReplies(for: id)
-            resultHUDs[Self.failedHUDID] = id
+            resultHUDs[Self.failedHUDID] = ResultTarget(id: id, end: end)
             _ = host.hud.present(DropletHUDRequest(
                 id: Self.failedHUDID, duration: 12, priority: .high,
                 accessibilityLabel: "\(session.title) failed", isExpanded: true, expandedContentHeight: replies.isEmpty ? 72 : 108
@@ -1792,7 +1818,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     provider: session.providerID ?? "", symbol: "exclamationmark", tint: .red, title: session.title,
                     status: ["Failed", turn.map { "after \(Formatting.elapsed($0))" }].compactMap { $0 }.joined(separator: " "),
                     meta: place.joined(separator: " · "), detail: error ?? "The turn failed.", style: .code,
-                    actions: droplet.replyActions(replies, to: id, closing: Self.failedHUDID), onOpen: open
+                    actions: droplet.replyActions(replies, to: id, endingAt: end, closing: Self.failedHUDID), onOpen: open
                 ) }
             })
             return
@@ -1829,38 +1855,38 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             let height: CGFloat = (last == nil ? 36 : 72) + (replies.isEmpty ? 0 : 36)
             let status = ["Done", turn.map { "in \(Formatting.elapsed($0))" }].compactMap { $0 }.joined(separator: " ")
             let meta = ((others > 0 ? ["+\(others) more"] : []) + place).joined(separator: " · ")
-            resultHUDs[Self.doneHUDID] = id
+            resultHUDs[Self.doneHUDID] = ResultTarget(id: id, end: end)
             _ = host.hud.present(DropletHUDRequest(
                 id: Self.doneHUDID, duration: replies.isEmpty ? 5 : 10,
                 accessibilityLabel: "\(session.title) is done", isExpanded: true, expandedContentHeight: height
             ) {
                 NoticeStrip(motion: .still, symbol: "checkmark.circle.fill", label: others > 0 ? "\(others + 1) done" : "Done", tint: .green)
             } expanded: { [weak self] in
-                self?.doneCard(id, session: session, status: status, meta: meta, diff: changed, last: last,
+                self?.doneCard(id, endingAt: end, session: session, status: status, meta: meta, diff: changed, last: last,
                                replies: replies, undoable: undoable, open: open)
             })
         }
     }
 
     private func doneCard(
-        _ id: String, session: SessionInfo, status: String, meta: String, diff: TurnDiff?, last: String?,
+        _ id: String, endingAt end: Date, session: SessionInfo, status: String, meta: String, diff: TurnDiff?, last: String?,
         replies: [String], undoable: Bool, open: @escaping @MainActor () -> Void
     ) -> NoticeCard {
         var undo: (@MainActor () -> Void)?
-        if undoable { undo = { [weak self] in self?.undoTurn(id) } }
+        if undoable { undo = { [weak self] in self?.undoTurn(id, endingAt: end) } }
         return NoticeCard(
             droplet: self, action: .message(id),
             provider: session.providerID ?? "", symbol: "checkmark", tint: .green, title: session.title,
             status: status, meta: meta, diff: diff, detail: last, style: .text,
-            actions: replyActions(replies, to: id, closing: Self.doneHUDID), onUndo: undo, onOpen: open
+            actions: replyActions(replies, to: id, endingAt: end, closing: Self.doneHUDID), onUndo: undo, onOpen: open
         )
     }
 
     /// The quick replies as a card's buttons, the first in accent.
-    func replyActions(_ texts: [String], to id: String, closing hud: String) -> [NoticeAction] {
+    private func replyActions(_ texts: [String], to id: String, endingAt end: Date, closing hud: String) -> [NoticeAction] {
         texts.enumerated().map { index, text in
             NoticeAction(title: text, role: index == 0 ? .accent : .quiet) { [weak self] in
-                self?.send(text, to: id, closing: hud)
+                self?.send(text, to: id, closing: hud, replyingTo: end)
             }
         }
     }

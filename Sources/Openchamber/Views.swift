@@ -2054,15 +2054,19 @@ private extension String {
 
 // MARK: - Expanded surface
 
-/// One session over the whole shelf: every step of the turn, everything it
-/// said last, what it changed, and Stop. Answering it stays in OpenChamber:
-/// the shelf only takes the keyboard for a widget that grabs it whenever it opens.
+/// One session over the whole shelf. Typing hands back to the focusable widget.
 struct SessionFocus: View {
     @ObservedObject var droplet: OpenchamberDroplet
+    @State private var showingChanges = false
 
     var body: some View {
         if let id = droplet.focusedSessionID ?? droplet.state.busySessionIDs.first {
             content(id)
+                .onChange(of: droplet.state.activity[id]?.promptID) { _, _ in showingChanges = false }
+                .onChange(of: droplet.focusedSessionID) { _, _ in showingChanges = false }
+                .onChange(of: droplet.presenting) { _, _ in showingChanges = false }
+                .onChange(of: droplet.turnDiffs[id]) { _, diff in if diff == nil { showingChanges = false } }
+                .onAppear { if !droplet.presenting { droplet.lookUpTurn(forSession: id) } }
         } else {
             WidgetMessage(text: "Nothing to show: the session is gone.")
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2075,6 +2079,8 @@ struct SessionFocus: View {
         let live = activity.liveText.flatMap { $0.isEmpty ? nil : $0 }
         let runner = Formatting.runner(of: session, model: droplet.modelName(forSession: id), server: droplet.serverLabel(forSession: id))
         let branch = session.flatMap { droplet.state.branches[$0.directory] }
+        let canPreview = !droplet.presenting && activity.endedAt != nil && activity.promptID != nil
+        let undo = droplet.actions[.undo(id)]
         return VStack(alignment: .leading, spacing: DroppySpacing.md) {
             HStack(spacing: DroppySpacing.smd) {
                 AgentMark(provider: session?.providerID ?? "", size: 22)
@@ -2136,27 +2142,38 @@ struct SessionFocus: View {
                 .accessibilityLabel("Close")
             }
 
-            HStack(alignment: .top, spacing: DroppySpacing.lg) {
-                StepList(calls: activity.calls, steps: activity.steps, hidesObjects: droplet.presenting)
-                    .frame(width: 190, alignment: .topLeading)
-                if droplet.presenting {
-                    HiddenWhilePresenting().frame(maxWidth: .infinity, alignment: .topLeading)
+            Group {
+                if canPreview, showingChanges, let prompt = activity.promptID {
+                    DiffPreview(droplet: droplet, id: id, prompt: prompt)
+                        .id(prompt)
+                        .transition(DroppyTransition.element)
                 } else {
-                    ScrollView {
-                        AgentWords(text: activity.failureMessage ?? live ?? activity.lastText ?? "", live: live != nil, tail: nil)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-                            .lineSpacing(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                    HStack(alignment: .top, spacing: DroppySpacing.lg) {
+                        StepList(calls: activity.calls, steps: activity.steps, hidesObjects: droplet.presenting)
+                            .frame(width: 190, alignment: .topLeading)
+                        if droplet.presenting {
+                            HiddenWhilePresenting().frame(maxWidth: .infinity, alignment: .topLeading)
+                        } else {
+                            ScrollView {
+                                AgentWords(text: activity.failureMessage ?? live ?? activity.lastText ?? "", live: live != nil, tail: nil)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+                                    .lineSpacing(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .defaultScrollAnchor(live == nil ? .top : .bottom)
+                        }
                     }
-                    // Follow the words as they come; a finished message reads from the top.
-                    .defaultScrollAnchor(live == nil ? .top : .bottom)
                 }
             }
             .frame(maxHeight: .infinity, alignment: .top)
 
             HStack(spacing: DroppySpacing.md) {
+                if canPreview {
+                    Button(showingChanges ? "Back to result" : "Changes") { showingChanges.toggle() }
+                        .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                }
                 if let diff = droplet.turnDiffs[id] {
                     HStack(spacing: 4) {
                         DiffText(diff: diff, size: 12)
@@ -2165,11 +2182,12 @@ struct SessionFocus: View {
                             .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                     }
                     .fixedSize()
-                    if !activity.isBusy, activity.promptID != nil {
-                        Button { droplet.undoTurn(id) } label: {
+                    if activity.finishedAt != nil, activity.promptID != nil {
+                        Button { droplet.undoTurn(id, endingAt: activity.finishedAt) } label: {
                             Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
                         }
                         .buttonStyle(DroppyCircleButtonStyle(size: 20))
+                        .disabled(undo == .sending || droplet.actions[.message(id)] == .sending)
                         .help("Undo this turn")
                         .accessibilityLabel("Undo this turn")
                     }
@@ -2178,15 +2196,16 @@ struct SessionFocus: View {
                     ContextMeter(share: share)
                 }
                 Spacer(minLength: DroppySpacing.sm)
-                if let status = droplet.actions[.message(id)] {
-                    Text(status.rawValue).font(.system(size: 12)).foregroundStyle(status == .failed ? Color.red : .secondary)
+                if let status = undo ?? droplet.actions[.message(id)] {
+                    Text(undo == .sending ? "Undoing…" : status.rawValue)
+                        .font(.system(size: 12)).foregroundStyle(status == .failed ? Color.red : .secondary)
                 }
                 if activity.isBusy { replyButton(id) }
             }
             if !activity.isBusy {
                 HStack(spacing: DroppySpacing.sm) {
-                    ForEach(Array(droplet.quickReplies(for: id).enumerated()), id: \.offset) { _, text in
-                        Button(text) { droplet.send(text, to: id) }
+                    ForEach(Array(droplet.quickReplies(for: id, reviewing: showingChanges).enumerated()), id: \.offset) { _, text in
+                        Button(text) { droplet.send(text, to: id, replyingTo: activity.endedAt) }
                             .buttonStyle(DroppyQuietButtonStyle(size: .small))
                             .disabled(droplet.actions[.message(id)] == .sending)
                             .help(text)
@@ -2195,6 +2214,7 @@ struct SessionFocus: View {
                     replyButton(id)
                 }
                 .lineLimit(1)
+                .disabled(undo == .sending)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2209,6 +2229,93 @@ struct SessionFocus: View {
                 .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
                 .disabled(droplet.state.sessions[id] == nil || droplet.actions[.message(id)] == .sending)
         }
+    }
+}
+
+private struct DiffPreview: View {
+    let droplet: OpenchamberDroplet
+    let id: String
+    let prompt: String
+    @State private var files: [FileChange]?
+    @State private var selected = 0
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        Group {
+            if let files, files.indices.contains(selected) {
+                HStack(alignment: .top, spacing: DroppySpacing.md) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: DroppySpacing.xs) {
+                            ForEach(files.indices, id: \.self) { index in
+                                fileButton(files[index], index: index)
+                            }
+                        }
+                    }
+                    .frame(width: 190)
+                    patch(files[selected]).id(selected)
+                }
+            } else if failed {
+                HStack {
+                    Text("Couldn’t load changes.").foregroundStyle(.red)
+                    Button("Retry") { attempt += 1 }.buttonStyle(DroppyQuietButtonStyle(size: .small))
+                }
+            } else {
+                WidgetMessage(text: files == nil ? "Loading changes…" : "No file changes in this turn.")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: attempt) {
+            failed = false
+            do {
+                let changes = try await droplet.changes(for: id, prompt: prompt)
+                if !Task.isCancelled { files = changes }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+
+    private func fileButton(_ file: FileChange, index: Int) -> some View {
+        Button { selected = index } label: {
+            HStack(spacing: DroppySpacing.xs) {
+                Text(verbatim: file.path)
+                    .font(.system(size: 12, weight: index == selected ? .semibold : .regular))
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                DiffText(diff: TurnDiff(files: 1, additions: file.additions, deletions: file.deletions)).fixedSize()
+            }
+            .padding(DroppySpacing.xsm)
+            .background(index == selected ? AdaptiveColors.notchSurfaceCardFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: DroppyRadius.small, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(index == selected ? .isSelected : [])
+        .help(file.path)
+    }
+
+    private func patch(_ file: FileChange) -> some View {
+        ScrollView([.horizontal, .vertical]) {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if file.patch.isEmpty {
+                    Text("No text preview available.")
+                } else {
+                    let lines = file.patch.split(separator: "\n", omittingEmptySubsequences: false)
+                    ForEach(lines.indices, id: \.self) { index in
+                        let line = lines[index]
+                        Text(verbatim: String(line))
+                            .fixedSize()
+                            .foregroundStyle(line.hasPrefix("+") ? Color.green : line.hasPrefix("-") ? .red
+                                             : line.hasPrefix("@@") ? .cyan : AdaptiveColors.notchSurfaceSecondaryText)
+                    }
+                }
+                if file.truncated { Text("Partial patch · Open ↗ for more").foregroundStyle(.orange) }
+            }
+            .font(.system(size: 11.5, design: .monospaced))
+            .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -2497,7 +2604,10 @@ struct NoticeCard: View {
     let onOpen: (@MainActor () -> Void)?
 
     var body: some View {
-        let feedback = action.flatMap { droplet.actions[$0] }
+        let feedback = action.flatMap { action in
+            if case let .message(id) = action, onUndo != nil, let undo = droplet.actions[.undo(id)] { return undo }
+            return droplet.actions[action]
+        }
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             HStack(spacing: DroppySpacing.smd) {
                 ZStack(alignment: .bottomTrailing) {
@@ -2528,6 +2638,7 @@ struct NoticeCard: View {
                         Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
                     }
                     .buttonStyle(DroppyCircleButtonStyle(size: 20))
+                    .disabled(feedback == .sending)
                     .help("Undo this turn")
                     .accessibilityLabel("Undo this turn")
                 }
