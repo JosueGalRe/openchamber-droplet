@@ -93,6 +93,8 @@ struct SessionActivity: Equatable, Sendable {
     var calls: [ToolCall] = []
     var finishedAt: Date?
     var failedAt: Date?
+    var failureMessage: String?
+    var endedAt: Date? { failedAt ?? finishedAt }
     /// The assistant's latest finished block of text in this turn.
     var lastText: String?
     /// Tool calls in this turn, all of them; `calls` keeps only the last few.
@@ -473,6 +475,16 @@ struct ActivityState: Equatable, Sendable {
         return busySessionIDs.filter { !waiting.contains($0) }
     }
 
+    /// Only turns this droplet actually heard finish. Keep their words in memory.
+    var recentSessionIDs: [String] {
+        let waiting = Set(waitingSessionIDs)
+        return activity.compactMap { id, turn -> (String, Date)? in
+            guard !turn.isBusy, let end = turn.endedAt, !waiting.contains(id),
+                  let session = sessions[id], !session.isArchived, session.ownerID == nil else { return nil }
+            return (id, end)
+        }.sorted { ($0.1, $0.0) > ($1.1, $1.0) }.prefix(10).map(\.0)
+    }
+
     func otherSessionIDs(at now: Date, stuck: Set<String>) -> [String] {
         let waiting = Set(waitingSessionIDs)
         let failed = recentFailures(at: now).filter { !waiting.contains($0) }
@@ -607,6 +619,7 @@ struct ActivityState: Equatable, Sendable {
             session.retry = nil
             session.failedAt = nil
             session.finishedAt = nil
+            session.failureMessage = nil
             // A new turn: last turn's words no longer describe what it is doing.
             session.lastText = nil
             session.liveText = nil
@@ -615,7 +628,7 @@ struct ActivityState: Equatable, Sendable {
             session.steps = 0
             activity[id] = session
 
-        case let .executionEnded(id, outcome, at, _):
+        case let .executionEnded(id, outcome, at, error):
             var session = activity[id, default: SessionActivity()]
             session.busySince = nil
             session.retry = nil
@@ -625,11 +638,9 @@ struct ActivityState: Equatable, Sendable {
             for index in session.calls.indices where session.calls[index].mark == .running {
                 session.calls[index].mark = outcome == .succeeded ? .succeeded : .failed
             }
-            switch outcome {
-            case .succeeded: session.finishedAt = at
-            case .failed: session.failedAt = at
-            case .interrupted: break
-            }
+            session.finishedAt = outcome == .succeeded ? at : nil
+            session.failedAt = outcome == .failed ? at : nil
+            session.failureMessage = outcome == .failed ? error ?? "The turn failed." : nil
             activity[id] = session
 
         case let .retryScheduled(id, attempt, at, scheduled):
@@ -761,6 +772,11 @@ struct ActivityState: Equatable, Sendable {
     /// A turn running since `since`: an earlier start corrects one taken from
     /// when the droplet first saw it, and a later one never moves it on.
     private mutating func markBusy(_ id: String, since: Date) {
+        if activity[id]?.endedAt != nil {
+            activity[id]?.finishedAt = nil
+            activity[id]?.failedAt = nil
+            activity[id]?.failureMessage = nil
+        }
         let current = activity[id]?.busySince ?? since
         activity[id, default: SessionActivity()].busySince = min(current, since)
     }

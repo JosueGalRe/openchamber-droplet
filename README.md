@@ -45,7 +45,9 @@ it in OpenChamber Desktop, on the right host, or expand it over the whole shelf 
 step of the turn, its full last message and Stop.
 
 With nothing running, the widget shows what your agents did today: turns, agent time,
-requests answered and lines changed.
+requests answered and lines changed. The clock in the Sessions header opens **Recent**:
+the last result of up to ten sessions, newest first. Select one to read the reply or
+error and see the change totals. Recent results stay in memory, not in preferences.
 
 ### Approvals without switching apps
 

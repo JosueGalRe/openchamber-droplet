@@ -352,6 +352,7 @@ extension ShelfWidgetContext {
 struct OpenchamberWidget: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let context: ShelfWidgetContext
+    @State private var showingRecent = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -365,9 +366,18 @@ struct OpenchamberWidget: View {
                         .accessibilityLabel("Show commands and messages")
                 }
                 if droplet.tab == .sessions, droplet.connection != .noServers {
+                    if showingRecent || !droplet.state.recentSessionIDs.isEmpty {
+                        Button { showingRecent.toggle() } label: {
+                            Image(systemName: showingRecent ? "xmark" : "clock.arrow.circlepath")
+                        }
+                        .buttonStyle(DroppyWashCircleButtonStyle(diameter: DroppyWashSize.row,
+                                                                 usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                        .help(showingRecent ? "Back to sessions" : "Recent sessions")
+                        .accessibilityLabel(showingRecent ? "Back to sessions" : "Recent sessions")
+                    }
                     NewSessionButton(droplet: droplet, context: context)
                 }
-                PageSwitch(droplet: droplet, context: context)
+                PageSwitch(droplet: droplet, context: context, showingRecent: $showingRecent)
             }
                 .padding(.bottom, DroppySpacing.smd)
             if droplet.connection == .noServers {
@@ -375,6 +385,9 @@ struct OpenchamberWidget: View {
                 Spacer(minLength: 0)
             } else if droplet.tab == .usage {
                 UsageRings(droplet: droplet, context: context)
+            } else if showingRecent {
+                RecentSessions(droplet: droplet, compact: context.isNarrow)
+                    .transition(DroppyTransition.element)
             } else {
                 SessionsPage(droplet: droplet, context: context)
             }
@@ -394,6 +407,7 @@ struct OpenchamberWidget: View {
         guard droplet.tab == .sessions else {
             return HeaderStatus(symbol: "gauge.with.dots.needle.33percent", title: "Usage")
         }
+        if showingRecent { return HeaderStatus(symbol: "clock", title: "Recent") }
         let busy = droplet.state.runningSessionIDs.count
         switch droplet.phase {
         case let .waiting(count):
@@ -502,6 +516,7 @@ private struct NewSessionButton: View {
 private struct PageSwitch: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let context: ShelfWidgetContext
+    @Binding var showingRecent: Bool
 
     var body: some View {
         HStack(spacing: DroppyWashChoiceButtonStyle.spacing) {
@@ -512,8 +527,11 @@ private struct PageSwitch: View {
 
     private func segment(_ tab: OpenchamberDroplet.WidgetTab, symbol: String, label: String) -> some View {
         let selected = droplet.tab == tab
-        let waiting = tab == .sessions && !selected && droplet.state.pendingCount > 0
-        return Button { droplet.select(tab) } label: { Image(systemName: symbol) }
+        let waiting = tab == .sessions && (!selected || showingRecent) && droplet.state.pendingCount > 0
+        return Button {
+            showingRecent = false
+            droplet.select(tab)
+        } label: { Image(systemName: symbol) }
         .buttonStyle(DroppyWashChoiceButtonStyle(isSelected: selected, accent: .green, isIconOnly: true,
                                                  usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
         .overlay(alignment: .topTrailing) {
@@ -1320,6 +1338,67 @@ private struct WorkflowLine: View {
     }
 }
 
+private struct RecentSessions: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let compact: Bool
+
+    var body: some View {
+        let ids = droplet.state.recentSessionIDs
+        if ids.isEmpty {
+            WidgetMessage(text: "No recent results.")
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DroppySpacing.smd) {
+                    ForEach(ids, id: \.self) { id in
+                        if let session = droplet.state.sessions[id], let turn = droplet.state.activity[id], let end = turn.endedAt {
+                            Button { droplet.focus(id) } label: {
+                                row(session, turn: turn, end: end)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private func row(_ session: SessionInfo, turn: SessionActivity, end: Date) -> some View {
+        let failed = turn.failedAt != nil
+        let server = droplet.serverLabel(forSession: session.id)
+        let summary = droplet.presenting ? nil : Formatting.headline(from: turn.failureMessage ?? turn.lastText)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: DroppySpacing.xsm) {
+                Image(systemName: failed ? "exclamationmark.triangle.fill" : "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(failed ? Color.red : .green)
+                    .frame(width: 14)
+                    .accessibilityLabel(failed ? "Failed" : "Done")
+                Text(verbatim: session.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                Spacer(minLength: DroppySpacing.xs)
+                if !compact, let diff = droplet.turnDiffs[session.id] {
+                    DiffText(diff: diff).fixedSize()
+                }
+                Text(end, style: .time).monospacedDigit().fixedSize()
+            }
+            HStack(spacing: DroppySpacing.xsm) {
+                Text(verbatim: [server, summary ?? session.project].compactMap { $0 }.joined(separator: " · "))
+                if compact, let diff = droplet.turnDiffs[session.id] {
+                    Spacer(minLength: 0)
+                    DiffText(diff: diff).fixedSize()
+                }
+            }
+            .padding(.leading, 14 + DroppySpacing.xsm)
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+        .lineLimit(1)
+        .contentShape(Rectangle())
+    }
+}
+
 /// Nothing running: one tile per server and how it is doing, where Agents
 /// shows a tile per agent: what the agents did today, and each server as a dot.
 private struct TodayPage: View {
@@ -1865,7 +1944,13 @@ struct SessionFocus: View {
                 if let run = droplet.autoRuns[id] {
                     AutoRunBadge(droplet: droplet, run: run)
                 }
-                ElapsedText(since: activity.busySince, size: 13)
+                if let end = activity.endedAt, !activity.isBusy {
+                    Text(end, style: .time)
+                        .font(.system(size: 12)).monospacedDigit()
+                        .foregroundStyle(activity.failedAt == nil ? Color.green : .red)
+                } else {
+                    ElapsedText(since: activity.busySince, size: 13)
+                }
                 if activity.isBusy {
                     let stop = droplet.actions[.stop(id)]
                     Button(stop == .failed ? "Retry stop" : stop == .sending ? "Stopping…" : "Stop") { droplet.interrupt(sessionID: id) }
@@ -1893,7 +1978,7 @@ struct SessionFocus: View {
                     HiddenWhilePresenting().frame(maxWidth: .infinity, alignment: .topLeading)
                 } else {
                     ScrollView {
-                        AgentWords(text: live ?? activity.lastText ?? "", live: live != nil, tail: nil)
+                        AgentWords(text: activity.failureMessage ?? live ?? activity.lastText ?? "", live: live != nil, tail: nil)
                             .font(.system(size: 12.5))
                             .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
                             .lineSpacing(2)
@@ -2422,7 +2507,7 @@ struct AwayCard: View {
             Spacer(minLength: 0)
             NoticeActions(actions: [
                 waiting.first.map { id in NoticeAction(title: "Review the request", role: .accent) { droplet.openSession(id) } }
-                    ?? NoticeAction(title: "Open the last one", role: .quiet) { if let id = ended.last?.sessionID { droplet.openSession(id) } },
+                    ?? NoticeAction(title: "Open the last one", role: .quiet) { if let id = ended.first?.sessionID { droplet.openSession(id) } },
             ])
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

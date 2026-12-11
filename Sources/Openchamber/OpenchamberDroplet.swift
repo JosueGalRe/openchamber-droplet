@@ -1387,9 +1387,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard recapsAway, minutes >= 5, let host else { return }
         let waiting = state.waitingSessionIDs
         // The latest turn of each session.
-        let ended = Dictionary(log.map { ($0.sessionID, $0) }) { _, latest in latest }.values
-            .filter { !waiting.contains($0.sessionID) }
-            .sorted { $0.title < $1.title }
+        var seen = Set(waiting)
+        let ended = log.reversed().filter { seen.insert($0.sessionID).inserted }
         guard !ended.isEmpty || !waiting.isEmpty else { return }
         let rows = min(4, ended.count + waiting.count)
         _ = host.hud.present(DropletHUDRequest(
@@ -1400,7 +1399,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             NoticeStrip(motion: .still, symbol: "moon.fill", label: "While away", tint: AdaptiveColors.notchSurfacePrimaryText)
         } expanded: { [weak self] in
             if let self {
-                AwayCard(droplet: self, minutes: minutes, ended: Array(ended), waiting: waiting)
+                AwayCard(droplet: self, minutes: minutes, ended: ended, waiting: waiting)
             }
         })
     }
@@ -1652,6 +1651,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if carded { recentTurnEnds = recentTurnEnds.filter { now.timeIntervalSince($0) < 5 } + [now] }
         let others = recentTurnEnds.count - 1
         let prompt = state.activity[id]?.promptID
+        let end = state.activity[id]?.finishedAt
         let client = serverID(forSession: id).flatMap { clients[$0] }
         Task { [weak self] in
             // What the turn changed rides on the card when the server says in time;
@@ -1662,8 +1662,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             }
             guard let self, let host = self.host else { return }
             if let diff, !diff.isEmpty {
-                turnDiffs[id] = diff
                 countToday { $0.lines.additions += diff.additions; $0.lines.deletions += diff.deletions; $0.lines.files += diff.files }
+            }
+            // A slow diff must never attach an undo or a reply to the next turn.
+            guard let end, state.activity[id]?.finishedAt == end, state.activity[id]?.promptID == prompt else { return }
+            if let diff, !diff.isEmpty {
+                turnDiffs[id] = diff
                 if let index = awayLog.lastIndex(where: { $0.sessionID == id }) { awayLog[index].diff = diff }
             }
             guard carded else { return }
@@ -2072,7 +2076,8 @@ extension OpenchamberDroplet: LiveActivityProviding {
 
 extension OpenchamberDroplet: ShelfWidgetProviding {
     public var widgetDescriptors: [ShelfWidgetDescriptor] {
-        [
+        let controls: CGFloat = 84 + (presenting ? 30 : 0) + (state.recentSessionIDs.isEmpty ? 0 : 30)
+        return [
             ShelfWidgetDescriptor(
                 id: Self.widgetID,
                 title: "OpenChamber",
@@ -2082,9 +2087,8 @@ extension OpenchamberDroplet: ShelfWidgetProviding {
                     preferredPairedWidth: 240,
                     contentHeight: .fixed(176),
                     // The header's halves beside the camera: the status, and
-                    // 24pt discs 6 apart: new session and the two pages, and
-                    // the presenting eye while it is on.
-                    notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 24, besideExtent: presenting ? 114 : 84)
+                    // 24pt discs 6 apart: pages, new session, history and privacy.
+                    notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 24, besideExtent: controls)
                 ),
                 searchKeywords: ["opencode", "agent", "session", "permission", "approve", "quota", "usage", "claude", "codex"]
             ),

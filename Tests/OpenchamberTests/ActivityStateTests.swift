@@ -352,6 +352,26 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.sessions["child"]?.ownerID == nil)
 }
 
+@Test func recentResultsAreTheLastVisibleTurnOfEachSessionInTimeOrder() {
+    var state = ActivityState()
+    state.apply(.sessionsListed([
+        SessionInfo(id: "a", title: "First", directory: "/repo"),
+        SessionInfo(id: "b", title: "Second", directory: "/repo"),
+        SessionInfo(id: "child", title: "Child", directory: "/repo", parentID: "a"),
+        SessionInfo(id: "old", title: "Archived", directory: "/repo", isArchived: true),
+    ]))
+    for id in ["a", "b", "child", "old"] { state.apply(.executionEnded(sessionID: id, outcome: .succeeded, at: t0)) }
+    state.apply(.executionEnded(sessionID: "a", outcome: .failed, at: t0.addingTimeInterval(2), error: "No quota"))
+    #expect(state.recentSessionIDs == ["a", "b"])
+    #expect(state.activity["a"]?.failureMessage == "No quota")
+    state.apply(.executionStarted(sessionID: "a", at: t0.addingTimeInterval(3)))
+    #expect(state.activity["a"]?.failureMessage == nil)
+    #expect(state.recentSessionIDs == ["b"])
+    state.apply(.executionEnded(sessionID: "a", outcome: .interrupted, at: t0.addingTimeInterval(4)))
+    state.apply(.sessionDeleted("b"))
+    #expect(state.recentSessionIDs.isEmpty)
+}
+
 @Test func theInboxKeepsEveryRequestButCountsEachSessionOnlyOnce() {
     var mac = ActivityState()
     mac.apply(.executionStarted(sessionID: "waiting", at: t0))
