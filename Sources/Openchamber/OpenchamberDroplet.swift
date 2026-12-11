@@ -403,12 +403,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return all.first { if case .failed = $0 { return true } else { return false } } ?? .connecting
     }
 
-    /// Every server's plan usage. A remote server's providers carry its name,
-    /// since the same provider there is usually another account.
+    /// The machine is part of the account's identity, even for identical quotas.
     var usage: [ProviderQuota] {
         servers.flatMap { server in
             (serverStates[server.id]?.usage ?? []).map { quota in
-                guard !server.isLocal else { return quota }
+                guard servers.count > 1 || !server.isLocal else { return quota }
                 return ProviderQuota(
                     id: "\(server.id).\(quota.id)", provider: quota.provider, name: quota.name,
                     plan: quota.plan, server: server.label, windows: quota.windows

@@ -274,8 +274,9 @@ private var relay: [String: Any] { [
     #expect(solo.visible == 3)
     #expect(solo.diameter == 62)
 
-    // Past the smallest readable ring, the rest are left out instead of shrinking further.
-    #expect(RingLayout(count: 8, width: 224, compact: true).visible == 3)
+    let scrolling = RingLayout(count: 8, width: 224, compact: true)
+    #expect(scrolling.diameter >= paired.diameter)
+    #expect(8 * scrolling.tileWidth > 224)
 }
 
 @MainActor @Test func providersReadByTheirProductName() {
@@ -295,6 +296,10 @@ private var relay: [String: Any] { [
     ])
 
     #expect(ProviderQuota.distinct([claude, copilot, addon]).map(\.id) == ["claude", "github-copilot"])
+    let unlimited = ProviderQuota(id: "other", provider: "other", name: "Other", plan: nil, windows: premium)
+    let remote = ProviderQuota(id: "remote.github-copilot", provider: "github-copilot", name: "GitHub Copilot", plan: nil,
+                               server: "devbox", windows: premium)
+    #expect(ProviderQuota.distinct([addon, unlimited, copilot, remote]) == [unlimited, copilot, remote])
     #expect(copilot.caption == "Unlimited")
     #expect(copilot.percentLeft == nil)
     #expect(claude.caption == "80% left")

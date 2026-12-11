@@ -1635,17 +1635,23 @@ struct UsageRings: View {
 
     var body: some View {
         let all = droplet.usage
-        let layout = RingLayout(count: all.count, width: context.availableSize.width, compact: context.isNarrow)
+        let width = context.availableSize.width - context.contentInsets.leading - context.contentInsets.trailing
+        let layout = RingLayout(count: all.count, width: width, compact: context.isNarrow)
         Group {
             if all.isEmpty {
                 WidgetMessage(text: droplet.connection == .live ? "No plan usage from OpenChamber yet." : "OpenChamber isn't reachable.")
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                HStack(alignment: .top, spacing: layout.spacing) {
-                    ForEach(all.prefix(layout.visible)) { provider in
-                        RingTile(droplet: droplet, provider: provider, diameter: layout.diameter, width: layout.tileWidth)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: layout.spacing) {
+                        ForEach(all) { provider in
+                            RingTile(droplet: droplet, provider: provider, diameter: layout.diameter, width: layout.tileWidth)
+                        }
                     }
+                    .frame(minWidth: width)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .droppyScrollEdgeFade(.horizontal)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -1655,8 +1661,7 @@ struct UsageRings: View {
     }
 }
 
-/// Rings shrink until every provider fits, down to a size that still reads;
-/// past that, the ones that do not fit are left out.
+/// Keep part of the next ring visible when the row scrolls.
 struct RingLayout: Equatable {
     let diameter: CGFloat
     let tileWidth: CGFloat
@@ -1671,7 +1676,9 @@ struct RingLayout: Equatable {
         spacing = compact ? DroppySpacing.sm : DroppySpacing.lg
         let fits = max(1, Int((width + spacing) / (smallest + labelRoom + spacing)))
         visible = max(1, min(count, fits))
-        tileWidth = min(largest + labelRoom + 16, (width + spacing) / CGFloat(visible) - spacing)
+        let perPage = max(1, Int(width / (largest + labelRoom + spacing)))
+        tileWidth = count > fits ? max(smallest + labelRoom, (width - largest / 2) / CGFloat(perPage) - spacing)
+            : min(largest + labelRoom + 16, (width + spacing) / CGFloat(visible) - spacing)
         diameter = min(largest, max(smallest, tileWidth - labelRoom))
     }
 }
@@ -1726,7 +1733,13 @@ private struct RingTile: View {
                     .font(.system(size: diameter < 48 ? 11 : 12))
                     .monospacedDigit()
                     .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-                if let pace {
+                if let server = provider.server {
+                    Text(verbatim: server)
+                        .font(.system(size: 11))
+                        .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if let pace {
                     Text(verbatim: pace.runsOut.map { Formatting.runsOut($0, now: now) } ?? "Lasts until reset")
                         .font(.system(size: 11))
                         .monospacedDigit()
@@ -1739,7 +1752,7 @@ private struct RingTile: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel([provider.name, provider.caption, pace?.runsOut.map { Formatting.runsOut($0, now: now) }].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel([provider.name, provider.server, provider.caption, pace?.runsOut.map { Formatting.runsOut($0, now: now) }].compactMap { $0 }.joined(separator: ", "))
         .hoverCard(droplet: droplet, isPresented: $showsDetail) {
             UsageDetail(droplet: droplet, provider: provider)
         }

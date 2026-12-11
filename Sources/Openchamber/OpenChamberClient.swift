@@ -393,7 +393,7 @@ struct ProviderQuota: Equatable, Sendable, Identifiable {
     let provider: String
     let name: String
     let plan: String?
-    /// The remote server this came from; nil for this Mac.
+    /// The machine label; omitted for a lone local server.
     var server: String? = nil
     /// Account-wide windows first, shortest first, then each model's.
     let windows: [QuotaWindow]
@@ -415,13 +415,12 @@ struct ProviderQuota: Equatable, Sendable, Identifiable {
     /// The pace of the window the ring shows.
     func pace(at now: Date) -> UsagePace? { tightest?.pace(at: now) }
 
-    /// One server's providers, without the ones that repeat another's windows
-    /// exactly: OpenChamber lists Copilot twice (`github-copilot` and
-    /// `github-copilot-addon` read the same quota), and two rings with the
-    /// same numbers read as two accounts.
+    /// Copilot's add-on can mirror its plan. Equal numbers alone don't identify an account.
     static func distinct(_ quotas: [ProviderQuota]) -> [ProviderQuota] {
-        quotas.reduce(into: []) { kept, quota in
-            if !kept.contains(where: { $0.windows == quota.windows }) { kept.append(quota) }
+        quotas.filter { quota in
+            quota.provider != "github-copilot-addon" || !quotas.contains {
+                $0.provider == "github-copilot" && $0.server == quota.server && $0.windows == quota.windows
+            }
         }
     }
 }
