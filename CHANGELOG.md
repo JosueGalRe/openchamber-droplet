@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Collected pending permissions, questions and workflows across machines. Put failures and stalled sessions first and stopped counting waiting sessions as running.
+- Moved long-lived permission choices behind the options button. Kept temporary approval visible until the server confirmed restoration and retried after disconnects.
+- Added Recent, one pinned session, a hover preview and a consistent click to expand. Kept ↗ for opening Desktop.
+- Added typed replies and new sessions alongside dictation. Kept failed drafts for retry and showed progress and confirmation for actions.
+- Added a file-by-file patch preview and suggested follow-ups based on the result, including failed tests.
+- Added 30-minute Focus, kept decisions visible and hid questions, dictation, drafts and patches while presenting.
+- Labeled usage by machine and made every account reachable by scrolling.
+
 ## [1.2.0] - 2026-12-11
 
 - Opened sessions in OpenChamber Desktop even when a development build of OpenChamber had taken over its openchamber:// links.

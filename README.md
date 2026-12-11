@@ -11,7 +11,7 @@
 <p align="center">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white">
   <img alt="Droppy 16.0.1+" src="https://img.shields.io/badge/Droppy-16.0.1%2B-5E5CE6">
-  <img alt="DroppyKit 1.19" src="https://img.shields.io/badge/DroppyKit-1.19-5E5CE6">
+  <img alt="DroppyKit 1.35" src="https://img.shields.io/badge/DroppyKit-1.35-5E5CE6">
   <img alt="Swift 6.2" src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white">
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey">
 </p>
@@ -30,7 +30,7 @@ whether a session is done, stuck or waiting on you.
 ### Sessions, narrated
 
 <p align="center">
-  <img src="docs/images/sessions.png" width="680" alt="The shelf widget under the notch: three sessions running, each with what it is doing, its server and project, and how long its turn has run">
+  <img src="docs/images/sessions.png" width="680" alt="Three running sessions and a pinned result on the camera island, with a stalled session first and Focus on">
 </p>
 
 Every running session gets a row: its title, what it is doing in plain words (*Running
@@ -40,11 +40,12 @@ Sessions that need a decision count as waiting, not running. Failures and stalle
 sessions come before healthy ones. Scroll through longer lists.
 A session on its own shows its words as the agent writes them, its model by name
 (*Opus 5.5 xhigh*, not `claude-opus-5-5`) and how full its context window is. Hover what a
-session is doing to read the whole command and its last message; click a session to open
-it in OpenChamber Desktop, on the right host, or expand it over the whole shelf for every
-step of the turn, its full last message and Stop.
+session is doing to read the whole command and its last message. Click a session to
+expand it over the shelf for every step, its full last message and Stop. **↗** opens
+it in OpenChamber Desktop on the right machine. **Pin** keeps one session on the
+shelf, even after it finishes. Decisions, failures and stalls still come first.
 
-With nothing running, the widget shows what your agents did today: turns, agent time,
+With nothing running or pinned, the widget shows what your agents did today: turns, agent time,
 requests answered and lines changed. The clock in the Sessions header opens **Recent**:
 the last result of up to ten sessions, newest first. Select one to read the reply or
 error and see the change totals. Recent results stay in memory, not in preferences.
@@ -82,9 +83,26 @@ switch.
 
 ### Talking back without a window
 
+Click **Reply** in an expanded session to type in the shelf. **Queue** sends the
+message after the current turn. **+** starts a session in a recent project: pick
+the project to type, or choose **Dictate instead**. A failed send keeps the draft
+for **Retry**. If creating the session succeeded, the retry uses that same session.
+
+<p align="center">
+  <img src="docs/images/reply.png" width="680" alt="A typed reply to API migration on devbox, ready to queue behind the current turn">
+</p>
+
+Open **Changes** on a result and select a file to read its patch. The preview
+marks partial patches. **Back to result** returns to the agent's reply.
+
+<p align="center">
+  <img src="docs/images/changes.png" width="600" alt="An expanded session showing three changed files, a patch and the Review changes reply">
+</p>
+
 A turn's card and its expanded view offer replies that fit the result: *Retry* or
 *Diagnose this* after a failure, *Commit it* or *Run the tests* after file changes,
-and *Summarize* or *Next steps?* otherwise. Custom replies in settings keep their
+and *Summarize* or *Next steps?* otherwise. A failed test run offers *Fix failing tests*
+and the patch view offers *Review changes*. Custom replies in settings keep their
 positions, and a blank hides that button. Undo asks before rolling back file changes.
 You can bring them back until the session's next message.
 
@@ -98,24 +116,28 @@ again: the words go to the session. Drop files on a session to hand them over.
 
 ### Noticing what you'd miss
 
+The moon in the header turns on **Focus** for 30 minutes. Only permissions,
+questions and workflow approvals interrupt you. Click it again to end Focus early.
+Results still appear in Recent.
+
 A session quiet for five minutes, one command running for ten, or the same call failing
 three times gets a yellow card with Stop. Come back from a locked or sleeping screen, or ten
 minutes away, to one card of what finished and what waits on you, a headline a turn. If you
 turn it on, copying a stack trace or a compiler error offers to send it to the session it
 belongs to; nothing leaves until you press Send. **Hide commands and messages** keeps them
 off the notch while you share your screen, including questions, answer options and
-dictated words. Turn it on in settings or with a shortcut.
+dictated words, drafts and file previews. Turn it on in settings or with a shortcut.
 
 ### Plan usage at a glance
 
 <p align="center">
-  <img src="docs/images/real-usage.png" width="551" alt="The Usage page: a ring per provider with its logo, Claude 59% left, Codex 100% left, OpenCode Go 96% left, GitHub Copilot unlimited">
+  <img src="docs/images/usage.png" width="680" alt="Seven accounts on Usage, with Claude, OpenCode Go and Copilot on This Mac and Codex on devbox">
 </p>
 
-The Usage page shows a ring per provider with what is left of its tightest window. A mark on
-the ring shows where an even pace would be by now, and the line under it says when the
-window runs out if that comes before it resets. Hover a ring for every window and when it
-resets. You get a notice on the notch as a window passes 80% and again at 95%.
+Usage shows a ring per provider and machine with what is left of its tightest
+window. Scroll sideways for more accounts. A mark shows where an even pace would
+be by now. Hover a ring for the plan, windows, expected run-out times and resets.
+You get a notice on the notch as a window passes 80% and again at 95%.
 
 ### Everywhere else Droppy lives
 
@@ -146,9 +168,9 @@ resets. You get a notice on the notch as a window passes 80% and again at 95%.
 
 Droppy's settings page for the droplet lists every server with its connection state and has
 a switch per kind of notch card, the quick replies, voice, the recap, privacy and links.
-Four global shortcuts, which you bind in Droppy: **Allow the oldest OpenChamber request
+Five global shortcuts, which you bind in Droppy: **Allow the oldest OpenChamber request
 once**, **Open the OpenChamber session that needs you**, **Talk to the OpenChamber session
-that needs you** and **Hide OpenChamber's commands and messages**.
+that needs you**, **Toggle OpenChamber focus for 30 minutes** and **Hide OpenChamber's commands and messages**.
 
 ### Links for Raycast, Shortcuts and scripts
 
@@ -159,7 +181,7 @@ web page can open that scheme, so all but `open` and `focus` need `token=`, the 
 settings, where **Copy example** puts a ready command on the clipboard.
 
 > [!NOTE]
-> The animation and the card, Done and Usage pictures were recorded on a MacBook's notch,
+> The animation and the permission and Done cards were recorded on a MacBook's notch,
 > with demo sessions. The rest come from the DroppyKit harness with sample data.
 
 ## How it connects
