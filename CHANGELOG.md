@@ -7,6 +7,7 @@
 - Added Recent, one pinned session, a hover preview and a consistent click to expand. Kept ↗ for opening Desktop.
 - Added typed replies and new sessions alongside dictation. Kept failed drafts for retry and showed progress and confirmation for actions.
 - Added a file-by-file patch preview and suggested follow-ups based on the result, including failed tests.
+- Made Done cards grow with the reply, with room for two title lines and five lines of text. Kept background updates from breaking Changes and Undo.
 - Added 30-minute Focus, kept decisions visible and hid questions, dictation, drafts and patches while presenting.
 - Labeled usage by machine and made every account reachable by scrolling.
 

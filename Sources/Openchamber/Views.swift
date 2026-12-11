@@ -2582,7 +2582,21 @@ struct NoticeAction {
 /// badge, the session, the state in its colour), then what it said or wants,
 /// then the decision, if there is one.
 struct NoticeCard: View {
-    enum Style { case text, code, question }
+    enum Style { case text, code, question, done }
+
+    static func doneHeight(detail: String?, hasReplies: Bool, presenting: Bool) -> CGFloat {
+        let headerAndActions: CGFloat = 60 + (hasReplies ? 44 : 0)
+        guard let detail else { return headerAndActions }
+        if presenting { return headerAndActions + DroppySpacing.md + 16 }
+        // The island is the narrowest card. Reserve at most five lines, even for a long report.
+        let insets = DroppyShellMetrics.expandedHUDContentInsets(usesNotchStyle: false)
+        let width = DroppyLiveActivityMetrics.interactiveIslandWidth - insets.leading - insets.trailing
+        let bounds = (String(detail.prefix(512)) as NSString).boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin,
+            attributes: [.font: NSFont.systemFont(ofSize: 13)]
+        )
+        return headerAndActions + DroppySpacing.md + min(80, ceil(bounds.height))
+    }
 
     @ObservedObject var droplet: OpenchamberDroplet
     var action: OpenchamberDroplet.Action? = nil
@@ -2604,14 +2618,21 @@ struct NoticeCard: View {
     let onOpen: (@MainActor () -> Void)?
 
     var body: some View {
+        let done = style == .done
         let feedback = action.flatMap { action in
             if case let .message(id) = action, onUndo != nil, let undo = droplet.actions[.undo(id)] { return undo }
             return droplet.actions[action]
         }
+        let summary = (Text(verbatim: feedback?.rawValue ?? status).fontWeight(.semibold).foregroundStyle(feedback == .failed ? .red : tint)
+            + diffText
+            + Text(verbatim: meta.isEmpty ? "" : " · \(meta)").foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
+            .font(.system(size: done ? 12 : 11))
+            .monospacedDigit()
+            .lineLimit(1)
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             HStack(spacing: DroppySpacing.smd) {
                 ZStack(alignment: .bottomTrailing) {
-                    AgentMark(provider: provider, size: 28)
+                    AgentMark(provider: provider, size: done ? 32 : 28)
                     // A black ring of fill, not a stroke, parts the badge from the icon.
                     ZStack {
                         Circle().fill(Color.black).frame(width: 16, height: 16)
@@ -2622,22 +2643,17 @@ struct NoticeCard: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(verbatim: title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: done ? 15 : 13, weight: .semibold))
                         .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                        .lineLimit(1)
-                    (Text(verbatim: feedback?.rawValue ?? status).fontWeight(.semibold).foregroundStyle(feedback == .failed ? .red : tint)
-                        + diffText
-                        + Text(verbatim: meta.isEmpty ? "" : " · \(meta)").foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .lineLimit(1)
+                        .lineLimit(done ? 2 : 1)
+                    if !done { summary }
                 }
-                Spacer(minLength: DroppySpacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if let onUndo {
                     Button(action: onUndo) {
                         Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
                     }
-                    .buttonStyle(DroppyCircleButtonStyle(size: 20))
+                    .buttonStyle(DroppyCircleButtonStyle(size: done ? 24 : 20))
                     .disabled(feedback == .sending)
                     .help("Undo this turn")
                     .accessibilityLabel("Undo this turn")
@@ -2646,21 +2662,22 @@ struct NoticeCard: View {
                     Button(action: onOpen) {
                         Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
                     }
-                    .buttonStyle(DroppyCircleButtonStyle(size: 20))
+                    .buttonStyle(DroppyCircleButtonStyle(size: done ? 24 : 20))
                     .help("Open in OpenChamber")
                     .accessibilityLabel("Open in OpenChamber")
                 }
             }
+            if done { summary }
             if droplet.presenting, detail != nil {
                 HiddenWhilePresenting()
             } else if let detail {
                 // A command or an error is shown as is: its backticks and asterisks are its own.
                 Text(style == .code ? AttributedString(detail) : Formatting.inlineMarkdown(detail))
-                    .font(style == .code ? .system(size: 11, design: .monospaced) : .system(size: 12))
+                    .font(style == .code ? .system(size: 11, design: .monospaced) : .system(size: done ? 13 : 12))
                     .foregroundStyle(style == .question ? AdaptiveColors.notchSurfacePrimaryText : AdaptiveColors.notchSurfaceSecondaryText)
-                    .lineLimit(2)
+                    .lineLimit(done ? 5 : 2)
                     .truncationMode(style == .code ? .middle : .tail)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: !done)
             }
             if !actions.isEmpty {
                 Spacer(minLength: 0)

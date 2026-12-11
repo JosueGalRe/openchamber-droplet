@@ -26,6 +26,10 @@ for quotas: keep the machine under its ring and scroll the whole row sideways
 once shrinking would make the labels unreadable. In the expanded session use a
 [scroll body](https://github.com/changeroa/StyleGallery/blob/main/patterns/viewport-shell/scroll-body-shell.md):
 keep the title and actions fixed while files and patch lines scroll independently.
+On Done cards, give the session two lines at 15 pt and the status the full
+width below it. Show up to five lines of 13 pt text. Size the card to the reply
+and keep the [actions at the bottom](https://github.com/changeroa/StyleGallery/blob/main/patterns/stacking/line-up.md)
+even when Droppy limits the height.
 
 ## 5. Components and states
 Use wash controls in the widget, glass on HUDs and the expanded surface.

@@ -1852,9 +1852,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             let replies = quickReplies(for: id)
             let changed: TurnDiff? = diff?.isEmpty == false ? diff : nil
             let undoable = changed != nil && prompt != nil
-            let height: CGFloat = (last == nil ? 36 : 72) + (replies.isEmpty ? 0 : 36)
+            let height = NoticeCard.doneHeight(detail: last, hasReplies: !replies.isEmpty, presenting: presenting)
             let status = ["Done", turn.map { "in \(Formatting.elapsed($0))" }].compactMap { $0 }.joined(separator: " ")
-            let meta = ((others > 0 ? ["+\(others) more"] : []) + place).joined(separator: " · ")
+            let meta = ((others > 0 ? ["+\(others) more"] : []) + place.reversed()).joined(separator: " · ")
             resultHUDs[Self.doneHUDID] = ResultTarget(id: id, end: end)
             _ = host.hud.present(DropletHUDRequest(
                 id: Self.doneHUDID, duration: replies.isEmpty ? 5 : 10,
@@ -1877,7 +1877,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return NoticeCard(
             droplet: self, action: .message(id),
             provider: session.providerID ?? "", symbol: "checkmark", tint: .green, title: session.title,
-            status: status, meta: meta, diff: diff, detail: last, style: .text,
+            status: status, meta: meta, diff: diff, detail: last, style: .done,
             actions: replyActions(replies, to: id, endingAt: end, closing: Self.doneHUDID), onUndo: undo, onOpen: open
         )
     }

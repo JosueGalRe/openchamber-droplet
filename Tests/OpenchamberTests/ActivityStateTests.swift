@@ -353,6 +353,15 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.sessions["child"]?.ownerID == nil)
 }
 
+@Test @MainActor func doneCardsGrowWithTheReplyButDoNotRevealItsLengthWhilePresenting() {
+    let short = "Done."
+    let long = String(repeating: "Another changed file.\n", count: 20)
+    #expect(NoticeCard.doneHeight(detail: long, hasReplies: true, presenting: false)
+            > NoticeCard.doneHeight(detail: short, hasReplies: true, presenting: false))
+    #expect(NoticeCard.doneHeight(detail: long, hasReplies: true, presenting: true)
+            == NoticeCard.doneHeight(detail: short, hasReplies: true, presenting: true))
+}
+
 @Test @MainActor func quickRepliesFollowTheResultWithoutOverwritingCustomSlots() {
     let defaults = OpenchamberDroplet.defaultQuickReplies
     let changed = TurnDiff(files: 1)
