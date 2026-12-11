@@ -2271,7 +2271,7 @@ private extension OpenchamberDroplet {
         sessionPulls = ["s1": [pull]]
         pullStates = PullStatus([
             "item": ["kind": "pull", "owner": pull.owner, "repo": pull.repo, "number": pull.number],
-            "state": ["state": "open", "checks": ["state": "pending"]],
+            "state": ["state": "open", "title": "Keep the title cache in step with renames", "checks": ["state": "pending"]],
         ]).map { [pull.key: $0] } ?? [:]
         scheduledSessions = ["w1": "Nightly dependency check"]
         focusedSessionID = "s1"

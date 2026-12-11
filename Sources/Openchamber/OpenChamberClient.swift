@@ -150,6 +150,7 @@ struct PullStatus: Equatable, Sendable {
     let pull: PullRef
     /// `open`, `closed` or `merged`.
     let state: String
+    let title: String?
     /// Nil once the pull is closed or merged.
     let checks: Checks?
 
@@ -159,6 +160,7 @@ struct PullStatus: Equatable, Sendable {
               let summary = record["state"] as? [String: Any], let state = summary["state"] as? String else { return nil }
         pull = PullRef(owner: owner, repo: repo, number: number)
         self.state = state
+        title = summary["title"] as? String
         checks = ((summary["checks"] as? [String: Any])?["state"] as? String).flatMap(Checks.init)
     }
 }

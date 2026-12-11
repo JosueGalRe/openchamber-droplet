@@ -1030,6 +1030,9 @@ private struct FormView: View {
 private struct SessionMarks: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let sessionID: String
+    @State private var showsPulls = false
+    /// The PRs the pointer was last on, which are the ones the card names.
+    @State private var hovered: PullMark?
 
     var body: some View {
         if let task = droplet.scheduledSessions[sessionID] {
@@ -1041,8 +1044,19 @@ private struct SessionMarks: View {
         }
         // Several numbers push the title out of the row, so they are counted by where they stand.
         let pulls = droplet.sessionPulls[sessionID] ?? []
-        ForEach(PullMark.groups(of: pulls, states: droplet.pullStates), id: \.mark) { group in
-            PullBadge(mark: group.mark, pulls: group.pulls, label: pulls.count == 1 ? "#\(pulls[0].number)" : "\(group.pulls.count)")
+        let groups = PullMark.groups(of: pulls, states: droplet.pullStates)
+        if let first = groups.first {
+            HStack(spacing: DroppySpacing.sm) {
+                ForEach(groups, id: \.mark) { group in
+                    PullBadge(mark: group.mark, pulls: group.pulls, label: pulls.count == 1 ? "#\(pulls[0].number)" : "\(group.pulls.count)")
+                        .onHover { if $0 { hovered = group.mark } }
+                }
+            }
+            // One card for all of them: crossing to the next badge changes what it says, without closing it.
+            .hoverCard(droplet: droplet, isPresented: $showsPulls) {
+                let group = groups.first { $0.mark == hovered } ?? first
+                PullDetail(mark: group.mark, pulls: group.pulls, states: droplet.pullStates, presenting: droplet.presenting)
+            }
         }
     }
 }
@@ -1091,12 +1105,12 @@ enum PullMark: CaseIterable {
 
     var words: String {
         switch self {
-        case .failing: "checks failed"
-        case .running: "checks running"
-        case .passing: "checks passed"
-        case .open: "open"
-        case .merged: "merged"
-        case .closed: "closed"
+        case .failing: "Checks failed"
+        case .running: "Checks running"
+        case .passing: "Checks passed"
+        case .open: "Open"
+        case .merged: "Merged"
+        case .closed: "Closed"
         }
     }
 }
@@ -1116,9 +1130,47 @@ private struct PullBadge: View {
         .font(.system(size: 12, weight: .medium))
         .monospacedDigit()
         .fixedSize()
-        .help("\(pulls.map(\.key).joined(separator: ", ")): \(mark.words)")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Pull request \(pulls.map { String($0.number) }.joined(separator: ", ")), \(mark.words)")
+    }
+}
+
+/// Which PRs a badge stands for: their numbers and titles.
+struct PullDetail: View {
+    let mark: PullMark
+    let pulls: [PullRef]
+    let states: [String: PullStatus]
+    let presenting: Bool
+
+    var body: some View {
+        // A number alone does not say which repository it is from.
+        let oneRepo = Set(pulls.map { "\($0.owner)/\($0.repo)" }).count == 1
+        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
+            HStack(spacing: 5) {
+                Image(systemName: mark.symbol).foregroundStyle(mark.color)
+                Text(verbatim: mark.words).foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            if presenting {
+                HiddenWhilePresenting()
+            } else {
+                ForEach(pulls, id: \.self) { pull in
+                    HStack(alignment: .firstTextBaseline, spacing: DroppySpacing.sm) {
+                        Text(verbatim: oneRepo ? "#\(pull.number)" : "\(pull.repo) #\(pull.number)")
+                            .monospacedDigit()
+                            .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                            .fixedSize()
+                        Text(verbatim: states[pull.key]?.title ?? "\(pull.owner)/\(pull.repo)")
+                            .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.system(size: 12.5))
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 340, alignment: .leading)
     }
 }
 

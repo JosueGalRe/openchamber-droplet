@@ -316,12 +316,13 @@ private var relay: [String: Any] { [
     let states = UIEvent(sseData: #"""
     {"type":"openchamber:tracked-items.changed","properties":{"states":[
       {"key":"k","fetchedAt":1,"item":{"provider":"github","kind":"pull","owner":"o","repo":"r","number":7},
-       "state":{"state":"open","checks":{"state":"failure","total":3,"failure":1}}},
+       "state":{"state":"open","title":"Fix it","checks":{"state":"failure","total":3,"failure":1}}},
       {"key":"i","fetchedAt":1,"item":{"provider":"github","kind":"issue","owner":"o","repo":"r","number":8},"state":{"state":"open"}}]}}
     """#)
     guard case let .pulls(pulls) = states else { Issue.record("no pulls"); return }
     #expect(pulls.count == 1)
     #expect(pulls.first?.pull == PullRef(owner: "o", repo: "r", number: 7))
+    #expect(pulls.first?.title == "Fix it")
     #expect(pulls.first?.checks == .failure)
     #expect(UIEvent(sseData: #"{"type":"openchamber:heartbeat","properties":{}}"#) == nil)
 }
