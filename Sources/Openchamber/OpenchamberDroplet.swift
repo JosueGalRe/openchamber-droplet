@@ -457,20 +457,22 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     self?.publish()
                 }
                 let stream = try await client.events(after: lastEventID)
-                setConnection(.live, for: server.id)
                 let uiFeed = Task { [weak self] in await self?.runUIFeed(client, serverID: id) }
                 defer {
                     uiFeed.cancel()
                     serverStates[id]?.uiConnectionID = nil
                 }
-                backoff = 2
-                wait = 2
                 refreshUsage(on: server.id, ifOlderThan: 60)
                 // shortcut: a feed that fell back to the relay stays on it until
                 // the stream drops; it does not probe for the direct address coming back.
                 for try await frame in stream {
                     switch frame {
                     case let .ready(replayReset):
+                        // Only now did the server take the socket: one that
+                        // refuses it has to keep backing off.
+                        backoff = 2
+                        wait = 2
+                        setConnection(.live, for: server.id)
                         if replayReset {
                             apply(try await client.seed(), from: server.id)
                             _ = try await listSessions(client, serverID: server.id)

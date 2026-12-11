@@ -446,6 +446,10 @@ actor OpenChamberClient {
         session = URLSession(configuration: configuration)
     }
 
+    /// A URLSession keeps its sockets until it is told to let go, and every
+    /// reconnect makes a client.
+    deinit { session.finishTasksAndInvalidate() }
+
     /// `GET /health` answers without auth, so this is how the droplet waits
     /// for a server to come up without spending a token on it.
     static func isReachable(_ baseURL: URL) async -> Bool {
