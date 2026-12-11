@@ -431,6 +431,27 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(state.otherSessionIDs(at: t0.addingTimeInterval(ActivityState.failureTTL), stuck: []) == ["busy", "quiet"])
 }
 
+@Test func pinKeepsAnIdleSessionBelowFailuresAndStallsWithoutCountingItAsRunning() {
+    var state = ActivityState()
+    state.apply(.sessionsListed([SessionInfo(id: "pin", title: "Keep in sight", directory: "/repo")]))
+    state.apply(.executionStarted(sessionID: "busy", at: t0))
+    state.apply(.executionStarted(sessionID: "quiet", at: t0.addingTimeInterval(1)))
+    state.apply(.executionEnded(sessionID: "failed", outcome: .failed, at: t0))
+    func rows() -> [String] { state.otherSessionIDs(at: t0, stuck: ["quiet"], pinned: "pin") }
+    #expect(rows() == ["failed", "quiet", "pin", "busy"])
+    #expect(state.runningSessionIDs == ["busy", "quiet"])
+    state.apply(.executionStarted(sessionID: "pin", at: t0))
+    #expect(rows() == ["failed", "quiet", "pin", "busy"])
+    state.apply(.formCreated(PendingForm(id: "q", sessionID: "pin", title: "Ready?")))
+    #expect(rows() == ["failed", "quiet", "busy"])
+    state.apply(.formSettled(sessionID: "pin", formID: "q"))
+    state.apply(.executionEnded(sessionID: "pin", outcome: .succeeded, at: t0))
+    state.apply(.sessionChanged(SessionChange(sessionID: "pin", isArchived: true)))
+    #expect(rows() == ["failed", "quiet", "busy"])
+    // A reconnect seeds running IDs before it lists the sessions.
+    #expect(state.otherSessionIDs(at: t0, stuck: ["quiet"], pinned: "busy") == ["failed", "quiet", "busy"])
+}
+
 @Test @MainActor func theCommandCenterListsWhatNeedsYouFirstAndEachSessionOnce() {
     let state = state(after: [
         wire("session.execution.started", ["sessionID": "s1"]),

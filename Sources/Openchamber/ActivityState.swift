@@ -499,11 +499,16 @@ struct ActivityState: Equatable, Sendable {
         }.sorted { ($0.1, $0.0) > ($1.1, $1.0) }.prefix(10).map(\.0)
     }
 
-    func otherSessionIDs(at now: Date, stuck: Set<String>) -> [String] {
+    func otherSessionIDs(at now: Date, stuck: Set<String>, pinned: String? = nil) -> [String] {
         let waiting = Set(waitingSessionIDs)
         let failed = recentFailures(at: now).filter { !waiting.contains($0) }
         let running = runningSessionIDs
-        return failed + running.filter(stuck.contains) + running.filter { !stuck.contains($0) }
+        var priority = failed + running.filter(stuck.contains)
+        if let pinned, sessions[pinned]?.isArchived == false, !waiting.contains(pinned), !priority.contains(pinned) {
+            priority.append(pinned)
+        }
+        let placed = Set(priority)
+        return priority + running.filter { !placed.contains($0) }
     }
 
     private func recentFailures(at now: Date) -> [String] {

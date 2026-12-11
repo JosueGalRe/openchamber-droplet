@@ -91,6 +91,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var resultHUDs: [String: String] = [:]
     /// The session the full-shelf view shows.
     @Published private(set) var focusedSessionID: String?
+    private struct Pin: Codable {
+        let id: String
+        let serverID: String
+    }
+    @Published private var pin: Pin?
+    var pinnedSessionID: String? { pin?.id }
     /// Sessions that look stuck, and how; minutes change once a minute.
     @Published private(set) var stuck: [String: StuckReason] = [:]
     /// Sessions let run without asking, until when.
@@ -161,7 +167,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var pendingText: [String: [String: String]] = [:]
     /// The same for the agent's thinking.
     private var pendingReasoning: [String: [String: String]] = [:]
-    /// Sessions whose prompt was asked for, so a hover asks once.
+    /// A hover and the expanded view can both ask for the same turn.
     private var turnLookups: Set<String> = []
     private var textFlush: Task<Void, Never>?
     private var focusPresentation: ExpandedSurfacePresentation?
@@ -188,6 +194,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     public func activate(host: DropletHost) throws {
         self.host = host
         tab = host.preferences.value(forKey: "tab", default: WidgetTab.sessions)
+        pin = host.preferences.value(forKey: "pinnedSession", as: Pin.self)
         if let stored = host.preferences.value(forKey: "today", as: TodayStats.self), stored.day == TodayStats.key(for: Date()) {
             today = stored
         }
@@ -573,6 +580,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             apply(.sessionChanged(SessionChange(sessionID: id, isArchived: true)), from: serverID)
         }
         apply(.sessionsListed(sessions), from: serverID)
+        // A pin can outlive the server's first page. Only ask the machine that owns it.
+        if let pin, pin.serverID == serverID, !sessions.contains(where: { $0.id == pin.id }) {
+            Task { [weak self] in
+                guard let session = try? await client.session(id: pin.id), let self,
+                      clients[serverID] === client, pinnedSessionID == pin.id else { return }
+                apply(.sessionsListed([session]), from: serverID)
+            }
+        }
         return sessions
     }
 
@@ -827,14 +842,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
               let serverID = serverID(forSession: id), let client = clients[serverID] else { return }
         turnLookups.insert(id)
         let directory = state.sessions[id]?.directory
+        let started = state.activity[id]?.busySince
         Task {
-            do {
-                let turn = try await client.turn(sessionID: id, directory: directory)
-                serverStates[serverID]?.activity.recover(turn, sessionID: id)
-                publish()
-            } catch {
-                turnLookups.remove(id)
-            }
+            defer { turnLookups.remove(id) }
+            guard let turn = try? await client.turn(sessionID: id, directory: directory),
+                  clients[serverID] === client, state.sessions[id] != nil,
+                  state.activity[id]?.busySince == started else { return }
+            serverStates[serverID]?.activity.recover(turn, sessionID: id)
+            publish()
         }
     }
 
@@ -912,11 +927,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     static let focusSurfaceID: ExpandedSurfaceID = "session"
 
+    func togglePin(_ id: String) {
+        guard let serverID = serverID(forSession: id) else { return }
+        pin = pinnedSessionID == id ? nil : Pin(id: id, serverID: serverID)
+        host?.preferences.setValue(pin, forKey: "pinnedSession")
+    }
+
     /// Takes the whole shelf over with one session: its steps, its words, Stop.
     func focus(_ id: String) {
+        guard let presentation = host?.notchSurface.presentExpandedSurface(ExpandedSurfacePresentationRequest(surfaceID: Self.focusSurfaceID)) else { return }
+        focusPresentation = presentation
         focusedSessionID = id
         refreshBranch(forSession: id)
-        focusPresentation = host?.notchSurface.presentExpandedSurface(ExpandedSurfacePresentationRequest(surfaceID: Self.focusSurfaceID))
     }
 
     func closeFocus() {
