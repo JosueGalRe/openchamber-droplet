@@ -8,6 +8,7 @@
 - Said on a permission's card why OpenChamber's auto-approval held it.
 - Marked sessions a scheduled task started, with a card when a scheduled run fails.
 - Showed the pull requests linked to a session with where their checks stand, with a card when one merges or its checks fail.
+- Counted a session's pull requests by where they stand when it has several, so they no longer push its title out of the row.
 - Added a + to the header that starts a session by voice in a recent project.
 - Asked the notch for the progress band while agents work and the attention band while one waits on you or failed, with the time worked or waited, so the row is no longer outranked by any other droplet's status row and stays up while it waits.
 - Bounded the port lookup for this Mac's server to five seconds.

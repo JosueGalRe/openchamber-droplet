@@ -325,3 +325,17 @@ private var relay: [String: Any] { [
     #expect(pulls.first?.checks == .failure)
     #expect(UIEvent(sseData: #"{"type":"openchamber:heartbeat","properties":{}}"#) == nil)
 }
+
+@Test func severalPullsAreCountedByWhereTheyStand() {
+    let pulls = (1...4).map { PullRef(owner: "o", repo: "r", number: $0) }
+    func status(_ number: Int, _ state: [String: Any]) -> (String, PullStatus) {
+        ("o/r#\(number)", PullStatus(["item": ["kind": "pull", "owner": "o", "repo": "r", "number": number], "state": state])!)
+    }
+    let states = Dictionary(uniqueKeysWithValues: [
+        status(1, ["state": "merged"]), status(2, ["state": "open", "checks": ["state": "failure"]]), status(3, ["state": "merged"]),
+    ])
+    let groups = PullMark.groups(of: pulls, states: states)
+    // The failing one leads; one whose state is not known yet reads as open.
+    #expect(groups.map(\.mark) == [.failing, .open, .merged])
+    #expect(groups.map { $0.pulls.map(\.number) } == [[2], [4], [1, 3]])
+}

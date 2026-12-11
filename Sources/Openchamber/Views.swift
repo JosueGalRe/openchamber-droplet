@@ -1039,38 +1039,86 @@ private struct SessionMarks: View {
                 .help("Started by \(task)")
                 .accessibilityLabel("Started by \(task)")
         }
-        ForEach(droplet.sessionPulls[sessionID] ?? [], id: \.self) { pull in
-            PullBadge(pull: pull, status: droplet.pullStates[pull.key])
+        // Several numbers push the title out of the row, so they are counted by where they stand.
+        let pulls = droplet.sessionPulls[sessionID] ?? []
+        ForEach(PullMark.groups(of: pulls, states: droplet.pullStates), id: \.mark) { group in
+            PullBadge(mark: group.mark, pulls: group.pulls, label: pulls.count == 1 ? "#\(pulls[0].number)" : "\(group.pulls.count)")
         }
     }
 }
 
-/// A linked PR beside a session's title: its number, and a mark for where
-/// its checks stand, or that it merged or closed.
+/// Where a linked PR stands, the one that needs you first.
+enum PullMark: CaseIterable {
+    case failing, running, passing, open, merged, closed
+
+    init(_ status: PullStatus?) {
+        self = switch (status?.state, status?.checks) {
+        case ("merged", _): .merged
+        case ("closed", _): .closed
+        case (_, .failure): .failing
+        case (_, .pending): .running
+        case (_, .success): .passing
+        default: .open
+        }
+    }
+
+    /// The PRs under each mark they have, in the marks' order.
+    static func groups(of pulls: [PullRef], states: [String: PullStatus]) -> [(mark: PullMark, pulls: [PullRef])] {
+        let marked = Dictionary(grouping: pulls) { PullMark(states[$0.key]) }
+        return allCases.compactMap { mark in marked[mark].map { (mark, $0) } }
+    }
+
+    var symbol: String {
+        switch self {
+        case .failing: "xmark.circle.fill"
+        case .running: "clock.fill"
+        case .passing: "checkmark.circle.fill"
+        case .open: "arrow.triangle.pull"
+        case .merged: "arrow.triangle.merge"
+        case .closed: "xmark.circle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .failing: .red
+        case .running: .yellow
+        case .passing: .green
+        case .merged: .purple
+        case .open, .closed: AdaptiveColors.notchSurfaceTertiaryText
+        }
+    }
+
+    var words: String {
+        switch self {
+        case .failing: "checks failed"
+        case .running: "checks running"
+        case .passing: "checks passed"
+        case .open: "open"
+        case .merged: "merged"
+        case .closed: "closed"
+        }
+    }
+}
+
+/// Linked PRs that stand alike, beside a session's title: the mark for where
+/// their checks stand, or that they merged or closed, and their number or count.
 private struct PullBadge: View {
-    let pull: PullRef
-    let status: PullStatus?
+    let mark: PullMark
+    let pulls: [PullRef]
+    let label: String
 
     var body: some View {
-        let quiet = AdaptiveColors.notchSurfaceTertiaryText
-        let (symbol, color, words): (String, Color, String) = switch (status?.state, status?.checks) {
-        case ("merged", _): ("arrow.triangle.merge", .purple, "merged")
-        case ("closed", _): ("xmark.circle", quiet, "closed")
-        case (_, .failure): ("xmark.circle.fill", .red, "checks failed")
-        case (_, .pending): ("clock.fill", .yellow, "checks running")
-        case (_, .success): ("checkmark.circle.fill", .green, "checks passed")
-        default: ("arrow.triangle.pull", quiet, "open")
-        }
         HStack(spacing: 3) {
-            Image(systemName: symbol).foregroundStyle(color)
-            Text(verbatim: "#\(pull.number)").foregroundStyle(quiet)
+            Image(systemName: mark.symbol).foregroundStyle(mark.color)
+            Text(verbatim: label).foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
         }
         .font(.system(size: 12, weight: .medium))
         .monospacedDigit()
         .fixedSize()
-        .help("\(pull.owner)/\(pull.repo) #\(pull.number): \(words)")
+        .help("\(pulls.map(\.key).joined(separator: ", ")): \(mark.words)")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Pull request \(pull.number), \(words)")
+        .accessibilityLabel("Pull request \(pulls.map { String($0.number) }.joined(separator: ", ")), \(mark.words)")
     }
 }
 
