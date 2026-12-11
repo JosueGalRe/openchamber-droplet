@@ -398,6 +398,36 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     droplet.deactivate()
 }
 
+@Test @MainActor func typedPromptOnlyTakesFocusWhileVisibleAndKeepsItsTargetOnFailure() async {
+    let droplet = OpenchamberDroplet()
+    #expect(droplet.widgetDescriptors[0].focusPolicy == .none)
+    droplet.composeNew(in: "/repo", on: "devbox")
+    let action = droplet.draft?.action
+    droplet.draftText = "  "
+    droplet.submitDraft()
+    #expect(droplet.actions.isEmpty)
+    #expect(droplet.widgetDescriptors[0].focusPolicy == .keyboardFocusable)
+    droplet.draftText = "Review the tests"
+    droplet.setPresenting(true)
+    droplet.submitDraft()
+    #expect(droplet.actions.isEmpty)
+    #expect(droplet.widgetDescriptors[0].focusPolicy == .none)
+    droplet.setPresenting(false)
+    droplet.submitDraft()
+    droplet.composeNew(in: "/other", on: "another")
+    #expect(droplet.draft?.serverID == "devbox")
+    #expect(droplet.draft?.action == action)
+    #expect(droplet.actions.values.first == .sending)
+    for _ in 0..<20 where droplet.actions.values.first == .sending { await Task.yield() }
+    #expect(droplet.actions.values.first == .failed)
+    #expect(droplet.draftText == "Review the tests")
+    droplet.submitDraft()
+    #expect(droplet.actions.values.first == .sending)
+    droplet.deactivate()
+    #expect(droplet.draftText.isEmpty)
+    #expect(droplet.draft == nil)
+}
+
 @Test func recentResultsAreTheLastVisibleTurnOfEachSessionInTimeOrder() {
     var state = ActivityState()
     state.apply(.sessionsListed([

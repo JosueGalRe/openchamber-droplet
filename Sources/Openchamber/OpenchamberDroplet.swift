@@ -102,6 +102,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// Sessions let run without asking, until when.
     @Published private(set) var autoRuns: [String: AutoRun] = [:]
     @Published private(set) var actions: [Action: ActionStatus] = [:]
+    @Published private(set) var draft: PromptDraft?
+    @Published var draftText = ""
     @Published private(set) var voice: VoiceState = .idle
     /// Commands, messages and errors stay off the notch while this is on.
     @Published private(set) var presenting = false
@@ -248,6 +250,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         actionTasks.values.forEach { $0.cancel() }
         actionTasks = [:]
         actions = [:]
+        cancelDraft()
         autoRunTasks.values.forEach { $0.cancel() }
         autoRunTasks = [:]
         for run in autoRuns.values { endAutoRun(run, quitting: true) }
@@ -910,17 +913,24 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     enum Action: Hashable {
         case permission(String), form(String), workflow(String), stop(String), message(String)
+        case start(UUID), undo(String), restore(String)
     }
 
     enum ActionStatus: String {
         case sending = "Sending…"
-        case failed = "Failed · Try again"
+        case failed = "Failed · Retry"
+        case approved = "Approved", rejected = "Rejected", sent = "Sent", queued = "Queued"
+        case stopped = "Stopped", undone = "Undone", restored = "Restored"
+
+        var succeeded: Bool { self != .sending && self != .failed }
     }
 
     /// A request can be answered from the shelf, its HUD or a shortcut.
     private func perform(_ action: Action, on serverID: String?, closing hud: String? = nil,
+                         success: ActionStatus = .sent,
                          work: @escaping @MainActor (OpenChamberClient, String) async throws -> Void) {
         guard actions[action] != .sending else { return }
+        let result = hud.flatMap { resultHUDs[$0] }
         actionTasks[action]?.cancel()
         actions[action] = .sending
         actionTasks[action] = Task {
@@ -930,14 +940,20 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 try Task.checkCancellation()
                 try await work(client, serverID)
                 guard !Task.isCancelled else { return }
-                actions[action] = nil
-                if let hud { host?.hud.dismiss(id: hud) }
+                actions[action] = success
+                if let hud, resultHUDs[hud] == result {
+                    host?.hud.dismiss(id: hud)
+                    resultHUDs[hud] = nil
+                }
                 host?.feedback.play(.success)
+                try? await Task.sleep(for: .milliseconds(1600))
+                if !Task.isCancelled { actions[action] = nil }
             } catch {
                 guard !Task.isCancelled else { return }
                 actions[action] = .failed
                 host?.log.error("action failed: \(error.localizedDescription)")
                 host?.feedback.play(.failure)
+                if draft?.action == action { return }
                 try? await Task.sleep(for: .seconds(8))
                 if !Task.isCancelled { actions[action] = nil }
             }
@@ -946,7 +962,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     func reply(to permission: PendingPermission, decision: String) {
         guard state.permissions.contains(permission) else { return }
-        perform(.permission(permission.id), on: serverID(forSession: permission.sessionID)) { client, serverID in
+        perform(.permission(permission.id), on: serverID(forSession: permission.sessionID),
+                success: decision == "reject" ? .rejected : .approved) { client, serverID in
             try await client.reply(to: permission, decision: decision)
             self.apply(.permissionSettled(sessionID: permission.sessionID, requestID: permission.id), from: serverID)
         }
@@ -954,7 +971,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     func interrupt(sessionID: String) {
         let directory = state.sessions[sessionID]?.directory
-        perform(.stop(sessionID), on: serverID(forSession: sessionID), closing: stuckHUDID(sessionID)) { client, _ in
+        perform(.stop(sessionID), on: serverID(forSession: sessionID), closing: stuckHUDID(sessionID), success: .stopped) { client, _ in
             try await client.interrupt(sessionID: sessionID, directory: directory)
         }
     }
@@ -1069,6 +1086,45 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     // MARK: Talking back
 
+    struct PromptDraft {
+        let title: String
+        let serverID: String
+        let directory: String
+        var sessionID: String?
+        let action: Action
+
+        var isNew: Bool {
+            if case .start = action { return true }
+            return false
+        }
+    }
+
+    func compose(to id: String) {
+        guard !presenting, draft == nil, let session = state.sessions[id], let serverID = serverID(forSession: id) else { return }
+        draft = PromptDraft(title: session.title, serverID: serverID, directory: session.directory, sessionID: id, action: .message(id))
+        closeFocus()
+        _ = host?.shelf.open(revealing: Self.widgetID)
+    }
+
+    func composeNew(in directory: String, on serverID: String) {
+        guard !presenting, draft == nil else { return }
+        draft = PromptDraft(title: (directory as NSString).lastPathComponent, serverID: serverID, directory: directory,
+                            action: .start(UUID()))
+    }
+
+    func cancelDraft() {
+        if draft != nil { holdShelfOpen(false) }
+        if let draft, actions[draft.action] == .failed { actions[draft.action] = nil }
+        draft = nil
+        draftText = ""
+    }
+
+    func submitDraft() {
+        let words = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !presenting, let draft, !words.isEmpty else { return }
+        deliver(draft, text: words, fromEditor: true)
+    }
+
     /// Who a reply that names no session goes to: the one open over the shelf,
     /// else the one that cannot go on without you, else the one that finished
     /// in the last half hour, else a lead with a question, else the one that
@@ -1178,7 +1234,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let id = permission.sessionID
         guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
         let directory = state.sessions[id]?.directory ?? permission.directory ?? ""
-        perform(.permission(permission.id), on: serverID(forSession: id)) { [self] client, serverID in
+        perform(.permission(permission.id), on: serverID(forSession: id), success: .approved) { [self] client, serverID in
             let previous = try await client.autoAcceptMode(sessionID: id)
             guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
             try await client.reply(to: permission, decision: "once")
@@ -1547,21 +1603,31 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     private func startSession(in directory: String, on serverID: String, prompt: String) {
-        guard let client = clients[serverID], !prompt.isEmpty else {
-            host?.log.error("no connection to start a session in \(directory)")
-            host?.feedback.play(.failure)
-            return
-        }
-        Task {
-            do {
+        guard !prompt.isEmpty else { return }
+        deliver(PromptDraft(title: "", serverID: serverID, directory: directory, action: .start(UUID())), text: prompt)
+    }
+
+    private func deliver(_ target: PromptDraft, text: String, fromEditor: Bool = false) {
+        let queue = target.sessionID.flatMap { state.activity[$0] }?.isBusy == true
+        perform(target.action, on: target.serverID, success: queue ? .queued : .sent) { [self] client, serverID in
+            if fromEditor && presenting { throw OpenChamberError.silent }
+            let directory = target.directory
+            let id: String
+            if let existing = target.sessionID {
+                id = existing
+            } else {
                 guard let session = try await client.createSession(directory: directory) else { throw OpenChamberError.invalidResponse }
+                try Task.checkCancellation()
                 apply(.sessionsListed([session]), from: serverID)
-                try await client.prompt(sessionID: session.id, text: prompt, queue: false, directory: directory)
-                host?.feedback.play(.success)
-            } catch {
-                host?.log.error("starting a session failed: \(error.localizedDescription)")
-                host?.feedback.play(.failure)
+                id = session.id
+                // A failed first prompt retries in the session we already created.
+                if fromEditor { draft?.sessionID = id }
             }
+            if fromEditor && (presenting || clients[serverID] !== client || actions[.undo(id)] == .sending || actions[.restore(id)] == .sending) {
+                throw OpenChamberError.silent
+            }
+            try await client.prompt(sessionID: id, text: text, queue: queue, directory: directory)
+            if fromEditor, !Task.isCancelled { cancelDraft() }
         }
     }
 
@@ -1904,7 +1970,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     func decide(_ run: WorkflowRun, approve: Bool) {
-        perform(.workflow(run.id), on: workflowServer(run)?.id) { client, _ in
+        guard state.workflowsAwaitingApproval.contains(run) else { return }
+        perform(.workflow(run.id), on: workflowServer(run)?.id, success: approve ? .approved : .rejected) { client, _ in
             try await client.workflow(run.id, approve ? "approve" : "decline")
         }
     }
@@ -2179,6 +2246,7 @@ extension OpenchamberDroplet: ShelfWidgetProviding {
                     // 24pt discs 6 apart: pages, focus, new session, history and privacy.
                     notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 24, besideExtent: controls)
                 ),
+                focusPolicy: draft != nil && !presenting ? .keyboardFocusable : .none,
                 searchKeywords: ["opencode", "agent", "session", "permission", "approve", "quota", "usage", "claude", "codex"]
             ),
         ]

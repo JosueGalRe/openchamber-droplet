@@ -355,6 +355,15 @@ struct OpenchamberWidget: View {
     @State private var showingRecent = false
 
     var body: some View {
+        if let draft = droplet.draft {
+            QuickPrompt(droplet: droplet, draft: draft, context: context)
+                .transition(DroppyTransition.element)
+        } else {
+            pages
+        }
+    }
+
+    private var pages: some View {
         VStack(alignment: .leading, spacing: 0) {
             WidgetHeader(status: status, wrap: context.notchWrap) {
                 if droplet.presenting {
@@ -420,8 +429,12 @@ struct OpenchamberWidget: View {
         if droplet.actions.values.contains(.failed) {
             return HeaderStatus(symbol: "exclamationmark.triangle.fill", title: "Action failed", tint: .red)
         }
+        if let confirmed = droplet.actions.values.first(where: \.succeeded) {
+            return HeaderStatus(symbol: "checkmark", title: confirmed.rawValue, tint: .green)
+        }
         guard droplet.tab == .sessions else {
-            return HeaderStatus(symbol: "gauge.with.dots.needle.33percent", title: "Usage")
+            let count = droplet.usage.count
+            return HeaderStatus(symbol: "gauge.with.dots.needle.33percent", title: count > 1 ? "Usage · \(count)" : "Usage")
         }
         if showingRecent { return HeaderStatus(symbol: "clock", title: "Recent") }
         let busy = droplet.state.runningSessionIDs.count
@@ -514,29 +527,110 @@ private struct WidgetHeader<Trailing: View>: View {
     }
 }
 
-/// Droppy's menu of recent projects; picking one listens for the first
-/// message of a new session there.
+private struct QuickPrompt: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let draft: OpenchamberDroplet.PromptDraft
+    let context: ShelfWidgetContext
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let status = droplet.actions[draft.action]
+        let sending = status == .sending
+        let queued = draft.sessionID.flatMap { droplet.state.activity[$0] }?.isBusy == true
+        let machine = droplet.servers.first { $0.id == draft.serverID }?.label
+        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
+            WidgetHeader(status: HeaderStatus(symbol: "square.and.pencil", title: draft.isNew ? "New session" : "Reply"),
+                         wrap: context.notchWrap) {
+                Button { droplet.cancelDraft() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(DroppyWashCircleButtonStyle(diameter: DroppyWashSize.row, usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                    .accessibilityLabel("Discard draft")
+                    .help("Discard draft")
+                    .disabled(sending)
+            }
+            HStack(spacing: DroppySpacing.sm) {
+                Text(verbatim: draft.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                Spacer(minLength: 0)
+                if let machine {
+                    Text(verbatim: machine).font(.system(size: 12)).foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+                        .layoutPriority(1)
+                }
+            }
+            .lineLimit(1)
+            if droplet.presenting {
+                HiddenWhilePresenting()
+                Spacer(minLength: 0)
+            } else {
+                TextField("Message the agent", text: $droplet.draftText, axis: .vertical)
+                    .font(.system(size: 13))
+                    .lineLimit(2, reservesSpace: true)
+                    .dropletGlassTextField(height: 48, leadingInset: 16, trailingInset: 16, usesFlatChrome: true)
+                    .onSubmit { droplet.submitDraft() }
+                    .focused($focused)
+                    .disabled(sending)
+                    .onExitCommand { if !sending { droplet.cancelDraft() } }
+                    .task(id: context.isShelfTransitioning) {
+                        guard !context.isPreview, !context.isShelfTransitioning else { return }
+                        // A visible widget's descriptor refresh can trail the editor by one tick.
+                        if droplet.host?.shelf.requestKeyboardFocus() != true {
+                            try? await Task.sleep(for: .milliseconds(300))
+                            guard !Task.isCancelled, droplet.host?.shelf.requestKeyboardFocus() == true else { return }
+                        }
+                        focused = true
+                    }
+                    .simultaneousGesture(TapGesture().onEnded { _ = droplet.host?.shelf.requestKeyboardFocus() })
+                Spacer(minLength: 0)
+                HStack(spacing: DroppySpacing.sm) {
+                    if status == .failed {
+                        Text("Failed").foregroundStyle(.red)
+                    } else if queued {
+                        Text("After this turn").foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+                    }
+                    Spacer(minLength: 0)
+                    Button(sending ? "Sending…" : status == .failed ? "Retry" : queued ? "Queue" : "Send") { droplet.submitDraft() }
+                        .buttonStyle(DroppyWashPillButtonStyle(height: context.washControlSize, tone: .accent(.orange),
+                                                              usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                        .disabled(sending || droplet.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .font(.system(size: 12))
+            }
+        }
+        .padding(context.contentInsets)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(!context.isShelfTransitioning)
+        .onAppear { if !context.isPreview { droplet.holdShelfOpen(true) } }
+        .onDisappear { if !context.isPreview { droplet.holdShelfOpen(false) } }
+    }
+}
+
 private struct NewSessionButton: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let context: ShelfWidgetContext
 
     var body: some View {
-        DroppyKitLiquidMenuButton(title: "New session by voice", items: {
+        DroppyKitLiquidMenuButton(title: "New session", items: {
             let projects = droplet.recentProjects
             guard !projects.isEmpty else {
                 return [DropletLiquidMenuItem(title: "No projects yet", systemImage: "folder", isEnabled: false)]
             }
-            return projects.map { project in
-                DropletLiquidMenuItem(title: project.name, systemImage: "folder") {
+            let voice = projects.map { project in
+                DropletLiquidMenuItem(id: "voice:" + project.serverID + project.directory, title: project.name, systemImage: "mic") {
                     droplet.startVoiceSession(directory: project.directory, serverID: project.serverID)
                 }
             }
+            if droplet.presenting { return voice }
+            return projects.map { project in
+                DropletLiquidMenuItem(id: project.serverID + project.directory, title: project.name, systemImage: "folder") {
+                    droplet.composeNew(in: project.directory, on: project.serverID)
+                }
+            } + [DropletLiquidMenuItem(title: "Dictate instead", systemImage: "mic", beginsGroup: true, children: voice)]
         }) {
             DroppyKitLiquidMenuCircleTrigger(systemImage: "plus", diameter: DroppyWashSize.row,
                                               usesAdaptiveForegrounds: context.usesAdaptiveForegrounds)
         }
-        .help("New session by voice")
-        .accessibilityLabel("New session by voice")
+        .help("New session")
+        .accessibilityLabel("New session")
     }
 }
 
@@ -1336,7 +1430,7 @@ private struct WorkflowApproval: View {
                 NoticeAction(title: "Approve", role: .accent) { droplet.decide(run, approve: true) },
                 NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
             ], context: context)
-            .disabled(status == .sending)
+            .disabled(status == .sending || status?.succeeded == true)
         }
     }
 }
@@ -2106,9 +2200,15 @@ struct SessionFocus: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func replyButton(_ id: String) -> some View {
-        Button("Reply in OpenChamber") { droplet.openSession(id) }
-            .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
+    @ViewBuilder private func replyButton(_ id: String) -> some View {
+        if droplet.presenting {
+            Button("Reply in OpenChamber") { droplet.openSession(id) }
+                .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
+        } else {
+            Button("Reply") { droplet.compose(to: id) }
+                .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
+                .disabled(droplet.state.sessions[id] == nil || droplet.actions[.message(id)] == .sending)
+        }
     }
 }
 
@@ -2467,7 +2567,7 @@ struct NoticeCard: View {
                             }
                         }
                     }
-                    .disabled(feedback == .sending)
+                    .disabled(feedback == .sending || feedback?.succeeded == true)
                 }
             }
         }
