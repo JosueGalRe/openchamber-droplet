@@ -363,6 +363,23 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(OpenchamberDroplet.replies(["", "  ", ""], failed: true, diff: nil).isEmpty)
 }
 
+@Test @MainActor func focusMutesActivityForHalfAnHourButNeverDecisions() throws {
+    let droplet = OpenchamberDroplet()
+    let work = ActivityPhase.working(sessions: 2, since: t0)
+    let start = Date()
+    #expect(droplet.showsActivity(work))
+    droplet.toggleQuiet()
+    let until = try #require(droplet.quietUntil)
+    #expect(until >= start.addingTimeInterval(1800) && until <= Date().addingTimeInterval(1800))
+    #expect(!droplet.showsActivity(work))
+    #expect(!droplet.showsActivity(.failed(sessionID: "failed")))
+    #expect(droplet.showsActivity(.waiting(count: 1)))
+    droplet.toggleQuiet()
+    #expect(droplet.showsActivity(work))
+    #expect(!droplet.showsActivity(.idle))
+    droplet.deactivate()
+}
+
 @Test func recentResultsAreTheLastVisibleTurnOfEachSessionInTimeOrder() {
     var state = ActivityState()
     state.apply(.sessionsListed([

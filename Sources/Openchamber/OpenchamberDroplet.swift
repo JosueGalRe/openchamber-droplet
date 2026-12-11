@@ -105,6 +105,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var voice: VoiceState = .idle
     /// Commands, messages and errors stay off the notch while this is on.
     @Published private(set) var presenting = false
+    @Published private(set) var quietUntil: Date?
+    private var quietTimer: Task<Void, Never>?
     /// The pull requests each session is linked to.
     @Published private(set) var sessionPulls: [String: [PullRef]] = [:]
     /// Each tracked pull's state, by `PullRef.key`.
@@ -195,6 +197,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         self.host = host
         tab = host.preferences.value(forKey: "tab", default: WidgetTab.sessions)
         pin = host.preferences.value(forKey: "pinnedSession", as: Pin.self)
+        if let until = host.preferences.value(forKey: "quietUntil", as: Date.self), until > Date() {
+            setQuietUntil(until)
+        }
         if let stored = host.preferences.value(forKey: "today", as: TodayStats.self), stored.day == TodayStats.key(for: Date()) {
             today = stored
         }
@@ -220,6 +225,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         host.shortcuts.register(id: "presenting", title: "Hide OpenChamber's commands and messages", defaultShortcut: nil) { [weak self] in
             guard let self else { return }
             self.setPresenting(!self.presenting)
+        }
+        host.shortcuts.register(id: "focus-mode", title: "Toggle OpenChamber focus for 30 minutes", defaultShortcut: nil) { [weak self] in
+            self?.toggleQuiet()
         }
         presenting = host.preferences.value(forKey: "presenting", default: false)
         if !host.environment.isHarness {
@@ -248,7 +256,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         serverPoll = nil
         ticker?.cancel()
         ticker = nil
-        for id in ["approve-oldest", "open-waiting", "voice-reply", "presenting"] { host?.shortcuts.unregister(id: id) }
+        quietTimer?.cancel()
+        quietTimer = nil
+        quietUntil = nil
+        for id in ["approve-oldest", "open-waiting", "voice-reply", "presenting", "focus-mode"] { host?.shortcuts.unregister(id: id) }
         voiceCapture?.stop()
         voiceCapture = nil
         awayWatcher?.stop()
@@ -339,6 +350,34 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         presenting = on
         host?.preferences.setValue(on, forKey: "presenting")
         if on { host?.hud.dismiss(id: Self.clipboardHUDID) }
+    }
+
+    func toggleQuiet() {
+        setQuietUntil(quietUntil == nil ? Date().addingTimeInterval(30 * 60) : nil)
+    }
+
+    func showsActivity(_ phase: ActivityPhase) -> Bool {
+        if case .waiting = phase { return true }
+        return quietUntil == nil && phase != .idle
+    }
+
+    private func setQuietUntil(_ until: Date?) {
+        quietTimer?.cancel()
+        quietUntil = until
+        host?.preferences.setValue(until, forKey: "quietUntil")
+        if let until {
+            for id in newsHUDs.union([Self.doneHUDID, Self.failedHUDID, Self.awayHUDID, Self.clipboardHUDID]) {
+                host?.hud.dismiss(id: id)
+            }
+            for id in announcedStuck { host?.hud.dismiss(id: stuckHUDID(id)) }
+            recentTurnEnds = []
+            awayLog = []
+            quietTimer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow)))
+                if !Task.isCancelled { self?.setQuietUntil(nil) }
+            }
+        }
+        publish()
     }
 
     func setOffersCopiedErrors(_ on: Bool) {
@@ -1243,7 +1282,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard let host else { return }
         for id in announcedStuck where next[id] == nil { host.hud.dismiss(id: stuckHUDID(id)) }
         announcedStuck.formIntersection(next.keys)
-        guard showsStuckCards, !openChamberIsInFront else { return }
+        guard quietUntil == nil, showsStuckCards, !openChamberIsInFront else { return }
         for (id, reason) in next where !announcedStuck.contains(id) && !stuckSnoozed.contains(id) {
             announcedStuck.insert(id)
             presentStuckCard(id, reason: reason)
@@ -1419,7 +1458,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let log = awayLog
         awayLog = []
         let minutes = Int(Date().timeIntervalSince(since) / 60)
-        guard recapsAway, minutes >= 5, let host else { return }
+        guard quietUntil == nil, recapsAway, minutes >= 5, let host else { return }
         let waiting = state.waitingSessionIDs
         // The latest turn of each session.
         var seen = Set(waiting)
@@ -1446,7 +1485,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// Offers an error you just copied to the session it most likely belongs
     /// to. Nothing is sent until you press Send.
     private func offerCopiedError(_ text: String) {
-        guard offersCopiedErrors, !presenting, !openChamberIsInFront, let host,
+        guard quietUntil == nil, offersCopiedErrors, !presenting, !openChamberIsInFront, let host,
               let target = clipboardTarget(for: text), let session = state.sessions[target] else { return }
         let meta = ["You copied an error", session.project, serverLabel(forSession: target)].compactMap { $0 }.joined(separator: " · ")
         let excerpt = text.split(separator: "\n", omittingEmptySubsequences: true).prefix(2).joined(separator: "\n")
@@ -1550,7 +1589,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if next != phase { phase = next }
         if case .waiting = phase { waitingSince = waitingSince ?? now } else { waitingSince = nil }
 
-        if phase == .idle {
+        if !showsActivity(phase) {
             activitySubject.send(nil)
             lockScreenSubject.send(nil)
         } else {
@@ -1663,9 +1702,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let place = [session.project, serverLabel(forSession: id)].compactMap { $0 }
         let open: @MainActor () -> Void = { [weak self] in self?.openSession(id) }
         // Whether a card may show; what the turn changed is counted either way.
-        let showsCard = !openChamberIsInFront && session.ownerID == nil
+        let showsCard = quietUntil == nil && !openChamberIsInFront && session.ownerID == nil
         let last = state.activity[id]?.lastText
-        if awayWatcher?.awaySince != nil, recapsAway, session.ownerID == nil {
+        if quietUntil == nil, awayWatcher?.awaySince != nil, recapsAway, session.ownerID == nil {
             noteWhileAway(id, title: session.title, failed: outcome == .failed, text: outcome == .failed ? error : last, directory: session.directory)
         }
         if outcome == .failed {
@@ -1713,7 +1752,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 turnDiffs[id] = diff
                 if let index = awayLog.lastIndex(where: { $0.sessionID == id }) { awayLog[index].diff = diff }
             }
-            guard carded else { return }
+            guard carded, quietUntil == nil else { return }
             let replies = quickReplies(for: id)
             let changed: TurnDiff? = diff?.isEmpty == false ? diff : nil
             let undoable = changed != nil && prompt != nil
@@ -1938,8 +1977,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 guard let used = window.usedPercent,
                       let threshold = [95.0, 80.0].first(where: { used >= $0 }) else { continue }
                 let key = "\(provider.id).\(window.id).\(Int(threshold)).\(window.resetAt?.timeIntervalSince1970 ?? 0)"
-                guard usageWarnings.insert(key).inserted else { continue }
-                let name = "\(provider.name) \(Formatting.windowLabel(window, in: provider))"
+                guard usageWarnings.insert(key).inserted, quietUntil == nil else { continue }
+                let name = ["\(provider.name) \(Formatting.windowLabel(window, in: provider))", provider.server].compactMap { $0 }.joined(separator: " · ")
                 newsHUDs.insert("openchamber.usage")
                 _ = host.hud.present(DropletHUDRequest(id: "openchamber.usage", duration: 4, accessibilityLabel: "\(name) at \(Int(used))%") {
                     UsageStrip(provider: provider.provider, percent: used, label: name)
@@ -1957,7 +1996,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         _ id: String, session sessionID: String?, title: String, status: String, strip: String, detail: String? = nil,
         symbol: String, tint: Color, duration: TimeInterval = 5
     ) {
-        guard showsNewsCards, !openChamberIsInFront, let host else { return }
+        guard quietUntil == nil, showsNewsCards, !openChamberIsInFront, let host else { return }
         newsHUDs.insert(id)
         let session = sessionID.flatMap { state.sessions[$0] }
         let meta = [session?.project, sessionID.flatMap(serverLabel(forSession:))].compactMap { $0 }.joined(separator: " · ")
@@ -2122,7 +2161,7 @@ extension OpenchamberDroplet: LiveActivityProviding {
 
 extension OpenchamberDroplet: ShelfWidgetProviding {
     public var widgetDescriptors: [ShelfWidgetDescriptor] {
-        let controls: CGFloat = 84 + (presenting ? 30 : 0) + (state.recentSessionIDs.isEmpty ? 0 : 30)
+        let controls: CGFloat = 114 + (presenting ? 30 : 0) + (state.recentSessionIDs.isEmpty ? 0 : 30)
         return [
             ShelfWidgetDescriptor(
                 id: Self.widgetID,
@@ -2133,7 +2172,7 @@ extension OpenchamberDroplet: ShelfWidgetProviding {
                     preferredPairedWidth: 240,
                     contentHeight: .fixed(176),
                     // The header's halves beside the camera: the status, and
-                    // 24pt discs 6 apart: pages, new session, history and privacy.
+                    // 24pt discs 6 apart: pages, focus, new session, history and privacy.
                     notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 24, besideExtent: controls)
                 ),
                 searchKeywords: ["opencode", "agent", "session", "permission", "approve", "quota", "usage", "claude", "codex"]

@@ -385,6 +385,13 @@ struct OpenchamberWidget: View {
                         NewSessionButton(droplet: droplet, context: context)
                     }
                 }
+                let quiet = droplet.quietUntil
+                Button { droplet.toggleQuiet() } label: { Image(systemName: quiet == nil ? "moon" : "moon.fill") }
+                    .buttonStyle(DroppyWashCircleButtonStyle(diameter: DroppyWashSize.row, tone: quiet == nil ? .neutral : .accent(.indigo),
+                                                             usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                    .help(quiet.map { "Focus until \($0.formatted(date: .omitted, time: .shortened)). Click to end." }
+                          ?? "Focus for 30 minutes. Only requests that need you will interrupt.")
+                    .accessibilityLabel(quiet == nil ? "Focus for 30 minutes" : "End focus")
                 PageSwitch(droplet: droplet, context: context, showingRecent: $showingRecent)
             }
                 .padding(.bottom, DroppySpacing.smd)
@@ -475,7 +482,11 @@ private struct WidgetHeader<Trailing: View>: View {
             } else {
                 HStack(spacing: DroppySpacing.xsm) {
                     symbol
-                    title(status.title)
+                    ViewThatFits(in: .horizontal) {
+                        title(status.title)
+                        if let short = status.shortTitle { title(short) }
+                        Color.clear.frame(width: 0, height: 0)
+                    }
                     Spacer(minLength: DroppySpacing.sm)
                     trailing
                 }
@@ -490,6 +501,8 @@ private struct WidgetHeader<Trailing: View>: View {
 
     private var symbol: some View {
         Image(systemName: status.symbol).font(.system(size: 11, weight: .semibold))
+            .accessibilityLabel(status.title)
+            .help(status.title)
     }
 
     private func title(_ text: String) -> some View {
@@ -497,6 +510,7 @@ private struct WidgetHeader<Trailing: View>: View {
             .font(.system(size: 12, weight: .semibold))
             .monospacedDigit()
             .lineLimit(1)
+            .accessibilityHidden(true)
     }
 }
 
