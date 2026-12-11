@@ -116,6 +116,25 @@ struct SessionActivity: Equatable, Sendable {
 
     var isBusy: Bool { busySince != nil }
 
+    /// A passing rerun supersedes an earlier failure in the same turn.
+    var testsFailed: Bool {
+        let test = calls.last { call in
+            let invocation = Narration(call: call)
+            guard invocation.verb == "Running", let command = invocation.object else { return false }
+            let words = command.split(separator: " ")
+            guard let program = words.first else { return false }
+            if ["pytest", "vitest", "jest", "xctest"].contains(program) { return true }
+            if ["npm", "pnpm", "yarn", "bun"].contains(program), words.last == "run" {
+                return (call.detail ?? call.target ?? "").contains("run test")
+            }
+            return ["swift", "xcodebuild", "go", "cargo", "npm", "pnpm", "yarn", "bun", "make", "dotnet"].contains(program)
+                && ["test", "tests", "vitest", "jest"].contains(words.last ?? "")
+        }
+        if let test { return test.mark == .failed }
+        let error = failureMessage?.lowercased() ?? ""
+        return error.contains("tests failed") || error.contains("test failed")
+    }
+
     /// Delivery and reconnect snapshots can reveal a new turn before its start event.
     mutating func clearResult() {
         guard endedAt != nil else { return }

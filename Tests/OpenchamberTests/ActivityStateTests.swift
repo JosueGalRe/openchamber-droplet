@@ -361,6 +361,24 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(OpenchamberDroplet.replies(defaults, failed: true, diff: changed).first == "Retry")
     #expect(OpenchamberDroplet.replies(["Commit it", " Verify logs ", ""], failed: true, diff: nil) == ["Retry", "Verify logs"])
     #expect(OpenchamberDroplet.replies(["", "  ", ""], failed: true, diff: nil).isEmpty)
+    #expect(OpenchamberDroplet.replies(defaults, failed: false, diff: changed, reviewing: true).last == "Review changes")
+    #expect(OpenchamberDroplet.replies(["", "Run the tests", "Ask first"], failed: false, diff: changed, reviewing: true) == ["Run the tests", "Ask first"])
+}
+
+@Test @MainActor func failedTestsSuggestAFixUntilTheRerunPasses() {
+    var turn = SessionActivity()
+    turn.calls = [ToolCall(id: "1", name: "shell", target: "swift test", mark: .failed),
+                  ToolCall(id: "2", name: "read", target: "test", mark: .succeeded)]
+    let choices = OpenchamberDroplet.replies(OpenchamberDroplet.defaultQuickReplies, failed: false,
+                                            diff: TurnDiff(files: 1), testsFailed: turn.testsFailed)
+    #expect(choices.first == "Fix failing tests")
+    #expect(!choices.contains("Commit it"))
+    turn.calls.append(ToolCall(id: "3", name: "shell", target: "swift test", mark: .succeeded))
+    #expect(!turn.testsFailed)
+    turn.calls.append(ToolCall(id: "4", name: "shell", target: "cat test", mark: .failed))
+    #expect(!turn.testsFailed)
+    turn.calls.append(ToolCall(id: "5", name: "shell", target: "pnpm run test", mark: .failed))
+    #expect(turn.testsFailed)
 }
 
 @Test @MainActor func focusMutesActivityForHalfAnHourButNeverDecisions() throws {

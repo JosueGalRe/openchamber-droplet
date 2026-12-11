@@ -331,15 +331,19 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     static let defaultQuickReplies = ["Commit it", "Run the tests", "Continue"]
 
-    func quickReplies(for id: String) -> [String] {
+    func quickReplies(for id: String, reviewing: Bool = false) -> [String] {
         let stored = host?.preferences.value(forKey: "quickReplies", default: Self.defaultQuickReplies) ?? Self.defaultQuickReplies
-        return Self.replies(stored, failed: state.activity[id]?.failedAt != nil, diff: turnDiffs[id])
+        let activity = state.activity[id]
+        return Self.replies(stored, failed: activity?.failedAt != nil, diff: turnDiffs[id],
+                            testsFailed: activity?.testsFailed == true, reviewing: reviewing)
     }
 
     /// Older settings save all three slots even when only one was edited.
-    static func replies(_ stored: [String], failed: Bool, diff: TurnDiff?) -> [String] {
-        let automatic = failed ? ["Retry", "Diagnose this", ""]
+    static func replies(_ stored: [String], failed: Bool, diff: TurnDiff?, testsFailed: Bool = false, reviewing: Bool = false) -> [String] {
+        var automatic = failed ? ["Retry", "Diagnose this", ""]
             : diff?.isEmpty == false ? defaultQuickReplies : ["Summarize", "Next steps?", "Continue"]
+        if testsFailed { automatic = ["Fix failing tests", "Diagnose this", "Retry"] }
+        if reviewing, !failed, !testsFailed, diff?.isEmpty == false { automatic[2] = "Review changes" }
         return stored.prefix(3).enumerated().compactMap { index, raw in
             let value = raw == defaultQuickReplies[index] ? automatic[index] : raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return value.isEmpty ? nil : value
