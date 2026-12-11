@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.2.0] - 2026-12-11
 
 - Opened sessions in OpenChamber Desktop even when a development build of OpenChamber had taken over its openchamber:// links.
 - Added workflow runs: a card to approve or decline one that waits on you, a line with its phase and agents while it runs, and a card when it finishes or fails.
