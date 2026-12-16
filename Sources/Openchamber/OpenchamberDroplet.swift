@@ -971,13 +971,25 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                      status: "Scheduled run failed", strip: "Failed", symbol: "exclamationmark", tint: .red, duration: 12)
     }
 
-    /// A side link's pages are of sessions the hub lists.
+    /// A side link's pages are of sessions the hub lists: one the hub's page
+    /// left out is asked of the hub, which finds it on its machine. A lookup
+    /// that could not reach the server is tried again a little later.
     private func lookUpUnknownSessions(on serverID: String) {
-        guard !places.viaHub(serverID), let client = clients[serverID],
+        let listedBy = places.viaHub(serverID) ? ChamberServer.localID : serverID
+        guard let client = clients[listedBy], let listed = serverStates[listedBy]?.activity.sessions,
               let unknown = serverStates[serverID]?.activity.unknownSessionIDs else { return }
-        for id in unknown where sessionLookups.insert("\(serverID) \(id)").inserted {
-            Task {
-                if let info = try? await client.session(id: id) { apply(.sessionsListed([info]), from: serverID) }
+        for id in unknown where listed[id] == nil {
+            let key = "\(listedBy) \(id)"
+            guard sessionLookups.insert(key).inserted else { continue }
+            Task { [weak self] in
+                do {
+                    guard let info = try await client.session(id: id), let self, clients[listedBy] === client else { return }
+                    apply(.sessionsListed([info]), from: listedBy)
+                } catch OpenChamberError.http(404) {
+                } catch {
+                    try? await Task.sleep(for: .seconds(30))
+                    self?.sessionLookups.remove(key)
+                }
             }
         }
     }
