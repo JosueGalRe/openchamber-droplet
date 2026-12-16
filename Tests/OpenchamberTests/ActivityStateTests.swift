@@ -838,3 +838,80 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     ]], now: t0)
     #expect(account == .limitFailover(LimitFailover(sessionID: "s1", providerID: "anthropic", change: .account(from: nil, to: "Work"))))
 }
+
+@Test func aRereadKeepsTheFolderEachRequestCameWithSoItsCardStillAnswersIt() {
+    let machine = "/nodes/f3b16232c208/home/me/app"
+    var state = state(after: [
+        wire("permission.asked", directory: machine, ["id": "p1", "sessionID": "w1", "action": "bash", "resources": ["ls"]]),
+        wire("form.created", directory: machine, ["form": ["id": "f1", "sessionID": "w1", "title": "Which?"]]),
+    ])
+    // What the card was drawn with.
+    let card = state.permissions[0]
+    let form = state.forms[0]
+    #expect(card.directory == machine)
+
+    // The hub's snapshot names no folder.
+    state.apply(ActivityWire.seed(from: [
+        "pending": ["w1": [
+            "permissions": [["id": "p1", "sessionID": "w1", "action": "bash", "resources": ["ls"]]],
+            "forms": [["id": "f1", "sessionID": "w1", "title": "Which?"]],
+        ]],
+        "serverTime": ms(t0),
+    ], now: t0))
+    #expect(state.permissions.map(\.directory) == [machine])
+    #expect(state.forms.map(\.directory) == [machine])
+    #expect(state.permissions.matching(card) == card)
+    #expect(state.forms.matching(form) == form)
+
+    // Seeded first, heard after: the event fills the folder in.
+    var seededFirst = ActivityState()
+    seededFirst.apply(.seeded(busy: [:], permissions: [PendingPermission(id: "p2", sessionID: "w1", action: "bash", resources: [], directory: nil)], forms: []))
+    seededFirst.apply(.permissionAsked(PendingPermission(id: "p2", sessionID: "w1", action: "bash", resources: [], directory: machine)))
+    #expect(seededFirst.permissions.map(\.directory) == [machine])
+
+    // Same id, another session: not the card's request.
+    let other = PendingPermission(id: "p1", sessionID: "elsewhere", action: "bash", resources: ["ls"], directory: machine)
+    #expect(state.permissions.matching(other) == nil)
+}
+
+@Test func anIncompleteSnapshotOnlyAdds() {
+    var state = state(after: [
+        wire("session.execution.started", ["sessionID": "s1"]),
+        wire("permission.asked", ["id": "p1", "sessionID": "s1", "action": "bash", "resources": []]),
+    ])
+    // OpenChamber has not finished reading its own sessions back yet.
+    state.apply(ActivityWire.seed(from: [
+        "sessions": ["s2": ["status": "busy"]],
+        "pending": ["s2": ["permissions": [["id": "p2", "sessionID": "s2", "action": "edit", "resources": []]]]],
+        "complete": false,
+        "serverTime": ms(t0),
+    ], now: t0))
+    #expect(state.busySessionIDs.sorted() == ["s1", "s2"])
+    #expect(state.permissions.map(\.id).sorted() == ["p1", "p2"])
+
+    // The complete one replaces.
+    state.apply(ActivityWire.seed(from: [
+        "sessions": ["s2": ["status": "busy"]],
+        "pending": ["s2": ["permissions": [["id": "p2", "sessionID": "s2", "action": "edit", "resources": []]]]],
+        "complete": true,
+        "serverTime": ms(t0),
+    ], now: t0))
+    #expect(state.busySessionIDs == ["s2"])
+    #expect(state.permissions.map(\.id) == ["p2"])
+}
+
+@Test func aHeldRequestSaysWhyInTheRequestItself() {
+    let asked = state(after: [
+        wire("permission.asked", ["id": "p1", "sessionID": "s1", "action": "bash", "resources": ["rm -rf build"], "message": "Held by safety net · deletes_data"]),
+        wire("permission.asked", ["id": "p2", "sessionID": "s1", "action": "bash", "resources": [], "message": "Held by safety net"]),
+        wire("permission.asked", ["id": "p3", "sessionID": "s1", "action": "bash", "resources": [], "message": "Allow this?"]),
+    ])
+    #expect(asked.heldReasons == ["p1": "Held: deletes data", "p2": "Held for review"])
+
+    var seeded = ActivityState()
+    seeded.apply(ActivityWire.seed(from: [
+        "pending": ["s1": ["permissions": [["id": "p1", "sessionID": "s1", "action": "bash", "resources": [], "message": "Held by safety net · git_history"]]]],
+        "serverTime": ms(t0),
+    ], now: t0))
+    #expect(seeded.heldReasons == ["p1": "Held: rewrites git history"])
+}

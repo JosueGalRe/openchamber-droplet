@@ -93,14 +93,14 @@ func liveHubBringsAMachinesSessionOnceAndRoutesActionsToIt() async throws {
         #expect(ended)
         try await hub.interrupt(sessionID: id, directory: folder)
         let seed = try await hub.seed()
-        if case let .seeded(busy, permissions, _, _) = seed {
+        if case let .seeded(busy, permissions, _, _, _) = seed {
             print("seed → \(busy.count) busy, \(permissions.count) permissions")
         }
 
         // The machine's own connection: pages and workflows only.
         if machine.canConnect, let direct = machine.directURLs.first, await OpenChamberClient.isReachable(direct) {
             let link = OpenChamberClient(server: machine, route: .direct(direct))
-            guard case let .seeded(_, _, _, pages) = try await link.seed() else { throw OpenChamberError.invalidResponse }
+            guard case let .seeded(_, _, _, pages, _) = try await link.seed() else { throw OpenChamberError.invalidResponse }
             let own = try await link.recentSessions()
             #expect(own.machines.isEmpty)
             #expect(own.sessions.allSatisfy { MachinePath.split($0.directory) == nil })

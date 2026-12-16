@@ -251,6 +251,8 @@ struct PendingPermission: Equatable, Identifiable, Sendable {
     /// What it wants to act on, for example the command.
     var resources: [String]
     var directory: String?
+    /// Why OpenChamber's safety net left it to you, in words.
+    var heldReason: String? = nil
 }
 
 struct PendingForm: Equatable, Identifiable, Sendable {
@@ -263,6 +265,34 @@ struct PendingForm: Equatable, Identifiable, Sendable {
     var moreQuestions = 0
     /// Set when the whole form is one pick from a list, which a card can answer.
     var choice: FormChoice? = nil
+}
+
+/// A request waiting on the user: one per session and id, whatever else changed.
+protocol PendingItem {
+    var id: String { get }
+    var sessionID: String { get }
+    var directory: String? { get set }
+}
+
+extension PendingPermission: PendingItem {}
+extension PendingForm: PendingItem {}
+
+extension Array where Element: PendingItem {
+    func matching(_ item: some PendingItem) -> Element? {
+        first { $0.id == item.id && $0.sessionID == item.sessionID }
+    }
+
+    /// A reread's requests over the ones known: a reread names no folder, so
+    /// each keeps the one its event gave. An incomplete one (the server still
+    /// settling) only adds.
+    func reread(_ fresh: [Element], complete: Bool) -> [Element] {
+        let kept = fresh.map { item in
+            var item = item
+            item.directory = item.directory ?? matching(item)?.directory
+            return item
+        }
+        return complete ? kept : kept + filter { kept.matching($0) == nil }
+    }
 }
 
 /// A selection follows a particular request, even if the same session has several.
@@ -312,8 +342,8 @@ enum ExecutionOutcome: String, Equatable, Sendable {
 /// The facts the reducer understands, already lifted out of the wire format.
 enum ActivityEvent: Equatable, Sendable {
     /// `/api/sessions/status`: replaces what is busy, with when each turn
-    /// started, and what is pending.
-    case seeded(busy: [String: Date], permissions: [PendingPermission], forms: [PendingForm], pages: [PendingForm] = [])
+    /// started, and what is pending. Only adds while not `complete`.
+    case seeded(busy: [String: Date], permissions: [PendingPermission], forms: [PendingForm], pages: [PendingForm] = [], complete: Bool = true)
     case sessionsListed([SessionInfo])
     case executionStarted(sessionID: String, at: Date)
     /// `error` is OpenCode's, as `ProviderAuthError: token expired`, on a failure.
@@ -632,17 +662,18 @@ struct ActivityState: Equatable, Sendable {
 
     mutating func apply(_ event: ActivityEvent) {
         switch event {
-        case let .seeded(busy, permissions, forms, pages):
+        case let .seeded(busy, permissions, forms, pages, complete):
             for (id, since) in busy { markBusy(id, since: since) }
-            for (id, value) in activity where value.isBusy && busy[id] == nil {
+            for (id, value) in activity where complete && value.isBusy && busy[id] == nil {
                 activity[id]?.busySince = nil
                 activity[id]?.retry = nil
             }
-            self.permissions = permissions
-            self.forms = forms
-            self.pages = pages
-            let pending = Set(permissions.map(\.id))
+            self.permissions = self.permissions.reread(permissions, complete: complete)
+            self.forms = self.forms.reread(forms, complete: complete)
+            self.pages = self.pages.reread(pages, complete: complete)
+            let pending = Set(self.permissions.map(\.id))
             heldReasons = heldReasons.filter { pending.contains($0.key) }
+            for permission in permissions { heldReasons[permission.id] = permission.heldReason ?? heldReasons[permission.id] }
 
         case let .permissionHeld(_, requestID, reason):
             heldReasons[requestID] = reason
@@ -783,16 +814,23 @@ struct ActivityState: Equatable, Sendable {
             break
 
         case let .permissionAsked(permission):
-            guard !permissions.contains(where: { $0.id == permission.id }) else { return }
-            permissions.append(permission)
+            heldReasons[permission.id] = permission.heldReason ?? heldReasons[permission.id]
+            if let index = permissions.firstIndex(where: { $0.id == permission.id }) {
+                permissions[index].directory = permissions[index].directory ?? permission.directory
+            } else {
+                permissions.append(permission)
+            }
 
         case let .permissionSettled(sessionID, requestID):
             permissions.removeAll { $0.id == requestID && $0.sessionID == sessionID }
             heldReasons[requestID] = nil
 
         case let .formCreated(form):
-            guard !forms.contains(where: { $0.id == form.id }) else { return }
-            forms.append(form)
+            if let index = forms.firstIndex(where: { $0.id == form.id }) {
+                forms[index].directory = forms[index].directory ?? form.directory
+            } else {
+                forms.append(form)
+            }
 
         case let .formSettled(sessionID, formID):
             forms.removeAll { $0.id == formID && $0.sessionID == sessionID }
@@ -1064,7 +1102,14 @@ enum ActivityWire {
                 if let page = page(id: item["id"], sessionID: item["sessionID"], title: item["title"], directory: nil) { pages.append(page) }
             }
         }
-        return .seeded(busy: busy, permissions: permissions, forms: forms, pages: pages)
+        return .seeded(busy: busy, permissions: permissions, forms: forms, pages: pages, complete: body["complete"] as? Bool ?? true)
+    }
+
+    /// OpenChamber 2.10's safety net says why it held a request in the
+    /// request itself, as `Held by safety net · deletes_data`.
+    static func safetyHold(_ message: String?) -> String? {
+        guard let match = message?.wholeMatch(of: /Held by safety net(?: · ([a-z_]+))?/) else { return nil }
+        return heldReason(match.1.map(String.init))
     }
 
     /// A page or secret card waiting for the user, as a form only OpenChamber
@@ -1229,7 +1274,8 @@ enum ActivityWire {
             sessionID: sessionID,
             action: data["action"] as? String ?? "permission",
             resources: data["resources"] as? [String] ?? [],
-            directory: directory
+            directory: directory,
+            heldReason: safetyHold(data["message"] as? String)
         )
     }
 

@@ -662,7 +662,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             if serverID == ChamberServer.localID { loadMachineCatalogs(client, sessions: sessions) }
             return sessions
         }
-        if case let .seeded(_, _, _, pages) = seed { apply(.pagesListed(pages), from: serverID) }
+        if case let .seeded(_, _, _, pages, _) = seed { apply(.pagesListed(pages), from: serverID) }
         return try await client.recentSessions().sessions
     }
 
@@ -750,7 +750,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if let id = event.sessionID { lastHeard[id] = now }
         // Nothing could be heard before the feed connected: a turn already
         // running when it did starts its quiet clock now, not at the turn's start.
-        if case let .seeded(busy, _, _, _) = event { for id in busy.keys { lastHeard[id] = now } }
+        if case let .seeded(busy, _, _, _, _) = event { for id in busy.keys { lastHeard[id] = now } }
         switch event {
         case .heard:
             return

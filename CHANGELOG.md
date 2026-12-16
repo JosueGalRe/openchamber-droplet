@@ -13,6 +13,7 @@
 - Opened a machine's sessions in Desktop's main window, which lists them, instead of a window of their own.
 - Found this Mac's server when Desktop's settings name an old port and Desktop 2.10 serves from a child process, so This Mac no longer disappears.
 - Heard a machine of this Mac's hub through the hub: each of its sessions shows once with its machine, replies, approvals, questions, Stop, workflows and auto-approval reach that machine, and a machine without a window of its own still shows. Its own connection now brings only its pages, workflow runs and scheduled runs.
+- Said again why OpenChamber's safety net held a request, which OpenChamber 2.10 sends with the request itself.
 
 ## [1.2.0] - 2026-12-11
 
