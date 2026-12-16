@@ -10,6 +10,7 @@
 - Made Done cards grow with the reply, with room for two title lines and five lines of text. Kept background updates from breaking Changes and Undo.
 - Added 30-minute Focus, kept decisions visible and hid questions, dictation, drafts and patches while presenting.
 - Labeled usage by machine and made every account reachable by scrolling.
+- Opened a machine's sessions in Desktop's main window, which lists them, instead of a window of their own.
 
 ## [1.2.0] - 2026-12-11
 

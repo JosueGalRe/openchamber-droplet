@@ -1038,7 +1038,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// Opens the session in OpenChamber Desktop, on the instance that owns it:
     /// the link names it, and Desktop opens the session there, in place or in
-    /// that instance's window.
+    /// that instance's window. A machine's session names Desktop's own server,
+    /// which lists it, so it opens in the main window.
     ///
     /// Desktop 2.5.0 and older ignore the name and look the session up on
     /// whatever instance the main window shows when the link arrives. For
@@ -1054,7 +1055,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             // nothing. Raising the main window first fixes that, and a session of
             // another host still ends up in that host's window, which Desktop raises.
             // shortcut: drop the focus link once Desktop raises the window it opens a session in.
-            guard let url = DesktopLinks.session(id, host: serverID) else { return }
+            guard let url = DesktopLinks.session(id, on: servers.first { $0.id == serverID }) else { return }
             if let focus = DesktopLinks.focus { Self.openInDesktop(focus, then: url) } else { Self.openInDesktop(url) }
             return
         }

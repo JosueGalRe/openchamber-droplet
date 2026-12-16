@@ -198,7 +198,9 @@ end-to-end encrypted relay when no direct address answers.
 - **Opening a session** goes through `openchamber://session/<id>?host=<id>`, which Desktop
   opens on the instance that owns the session
   ([openchamber#5366](https://github.com/openchamber/openchamber/pull/5366), in releases
-  after 2.5.0). With 2.5.0 and older, the droplet switches Desktop to the session's host first.
+  after 2.5.0). A session of one of this Mac's machines (Desktop 2.9's Machines) names this
+  Mac's own server, whose list includes it, so it opens in the main window. With 2.5.0 and
+  older, the droplet switches Desktop to the session's host first.
 
 > [!IMPORTANT]
 > This is a personal droplet. Reading Desktop's settings file and opening `openchamber://`

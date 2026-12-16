@@ -42,6 +42,9 @@ struct ChamberServer: Equatable, Sendable, Identifiable {
     var token: String
     /// Headers OpenChamber Desktop sends to this host, for example an access proxy's.
     let headers: [String: String]
+    /// A machine of this Mac's hub (OpenChamber 2.9's Machines): Desktop's own
+    /// server lists its sessions, so its main window can open them.
+    var isMachine = false
 
     var isLocal: Bool { id == Self.localID }
 }
@@ -73,6 +76,13 @@ enum DesktopLinks {
         link.path = "/" + id
         if let host { link.queryItems = [URLQueryItem(name: "host", value: host)] }
         return link.url
+    }
+
+    /// The link for a session of `server`. A machine's session names Desktop's
+    /// own server, whose hub lists it: naming the machine's host opens a
+    /// window of its own, since the main window's runtime is `local`.
+    static func session(_ id: String, on server: ChamberServer?) -> URL? {
+        session(id, host: server?.isMachine == true ? ChamberServer.localID : server?.id)
     }
 
     /// `openchamber://focus`: brings Desktop's main window to the front.
@@ -267,7 +277,8 @@ enum DesktopServers {
                 directURLs: direct,
                 relay: relay,
                 token: token,
-                headers: host["requestHeaders"] as? [String: String] ?? [:]
+                headers: host["requestHeaders"] as? [String: String] ?? [:],
+                isMachine: host["isMachine"] as? Bool ?? false
             ))
         }
         return servers
@@ -293,6 +304,8 @@ enum DesktopServers {
                   let hostID = host["hostId"] as? String else { return nil }
             host["id"] = hostID
             host["label"] = node["name"]
+            // The hub half: the hub merges the sessions of these records only (registry.list()).
+            host["isMachine"] = [node["clientId"], node["serverId"]].allSatisfy { !(($0 as? String) ?? "").isEmpty }
             let mine = ((secrets[nodeID] as? [String: Any])?["windows"] as? [String: Any])?[hostID] as? [String: Any]
             return host.merging(mine ?? [:]) { _, secret in secret }
         }
