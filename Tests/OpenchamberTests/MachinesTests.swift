@@ -211,3 +211,18 @@ private struct Places {
     #expect(OpenchamberDroplet.autoApprovalFolder(session: nil, request: nil) == nil)
     #expect(OpenchamberDroplet.autoApprovalFolder(session: "", request: "") == nil)
 }
+
+@Test func autoApprovalGoesBackThroughTheMachineItselfWhenTheHubCannot() throws {
+    let servers = [Places.mac, Places.sv5, Places.devbox]
+    // As a build before this one stored it.
+    let stored = #"{"sessionID":"w1","serverID":"local","directory":"/nodes/f3b16232c208/home/me/app","until":0,"restore":"ask"}"#
+    let run = try JSONDecoder().decode(OpenchamberDroplet.AutoRun.self, from: Data(stored.utf8))
+    let routes = OpenchamberDroplet.restoreRoutes(of: run, servers: servers)
+    #expect(routes.map(\.serverID) == [ChamberServer.localID, Places.sv5.id])
+    #expect(routes.map(\.directory) == ["/nodes/f3b16232c208/home/me/app", "/home/me/app"])
+
+    let local = OpenchamberDroplet.AutoRun(sessionID: "s1", serverID: ChamberServer.localID, directory: "/Users/me/app", until: Date(), restore: "ask")
+    #expect(OpenchamberDroplet.restoreRoutes(of: local, servers: servers).map(\.serverID) == [ChamberServer.localID])
+    let gone = OpenchamberDroplet.AutoRun(sessionID: "x1", serverID: ChamberServer.localID, directory: "/nodes/aaaaaaaaaaaa/home", until: Date(), restore: "ask")
+    #expect(OpenchamberDroplet.restoreRoutes(of: gone, servers: servers).count == 1)
+}

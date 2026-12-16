@@ -731,7 +731,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// connection is the side link, and while the hub is down so is the machine.
     private func setConnection(_ connection: Connection, for serverID: String, fromHub: Bool = false) {
         if places.viaHub(serverID), !fromHub {
+            guard serverStates[serverID]?.link != connection else { return }
             serverStates[serverID]?.link = connection
+            if connection == .live { endOverdueAutoRuns(reaching: serverID) }
             return
         }
         if serverID == ChamberServer.localID, connection != .live {
@@ -739,8 +741,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
         guard serverStates[serverID]?.connection != connection else { return }
         serverStates[serverID]?.connection = connection
-        if connection == .live {
-            for run in autoRuns.values where run.serverID == serverID && run.until <= Date() { endAutoRun(run) }
+        if connection == .live { endOverdueAutoRuns(reaching: serverID) }
+    }
+
+    private func endOverdueAutoRuns(reaching serverID: String) {
+        for run in autoRuns.values where run.until <= Date()
+            && Self.restoreRoutes(of: run, servers: servers).contains(where: { $0.serverID == serverID }) {
+            endAutoRun(run)
         }
     }
 
@@ -1393,6 +1400,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         [session, request].compactMap { $0 }.first { !$0.isEmpty }
     }
 
+    /// Where an auto-approval goes back: the server that set it, then, for a
+    /// session on a machine of this Mac's hub, the machine's own connection
+    /// in its own folder, which still answers while the hub is down.
+    nonisolated static func restoreRoutes(of run: AutoRun, servers: [ChamberServer]) -> [(serverID: String, directory: String)] {
+        var routes = [(serverID: run.serverID, directory: run.directory)]
+        if let machine = MachinePath.split(run.directory),
+           let own = servers.first(where: { $0.nodeID == machine.nodeID }), own.id != run.serverID {
+            routes.append((own.id, machine.path))
+        }
+        return routes
+    }
+
     var pendingRestore: AutoRun? {
         autoRuns.values.filter { $0.until <= Date() }.min { $0.until < $1.until }
     }
@@ -1406,22 +1425,26 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         autoRuns[id] = due
         saveAutoRuns()
         autoRunTasks[id]?.cancel()
-        let client = clients[run.serverID]
+        let routes = Self.restoreRoutes(of: run, servers: servers).compactMap { route in clients[route.serverID].map { ($0, route.directory) } }
         let preferences = host?.preferences
         autoRunTasks[id] = Task { [weak self] in
-            do {
-                guard let client else { throw OpenChamberError.silent }
-                try await client.setAutoAccept(sessionID: id, mode: run.restore, directory: run.directory)
-            } catch {
-                guard !Task.isCancelled, !quitting, let self, autoRuns[id] == due else { return }
-                host?.log.error("auto-approval restore pending: \(error.localizedDescription)")
-                scheduleEnd(of: due, retry: true)
-                return
+            var failure: Error = OpenChamberError.silent
+            for (client, directory) in routes where !Task.isCancelled {
+                do {
+                    try await client.setAutoAccept(sessionID: id, mode: run.restore, directory: directory)
+                    guard !Task.isCancelled, let self, autoRuns[id] == due else { return }
+                    autoRunTasks[id] = nil
+                    autoRuns[id] = nil
+                    preferences?.setValue(Array(autoRuns.values), forKey: "autoRuns")
+                    return
+                } catch {
+                    failure = error
+                }
             }
-            guard !Task.isCancelled, let self, autoRuns[id] == due else { return }
-            autoRunTasks[id] = nil
-            autoRuns[id] = nil
-            preferences?.setValue(Array(autoRuns.values), forKey: "autoRuns")
+            // The record stays until a server confirms the mode went back.
+            guard !Task.isCancelled, !quitting, let self, autoRuns[id] == due else { return }
+            host?.log.error("auto-approval restore pending: \(failure.localizedDescription)")
+            scheduleEnd(of: due, retry: true)
         }
     }
 
