@@ -2676,17 +2676,35 @@ extension OpenchamberDroplet: SettingsPaneProviding {
 // MARK: - Harness sample
 
 private extension OpenchamberDroplet {
-    /// What the harness shows: no network, two servers, one of everything.
+    /// What the harness shows: no network, This Mac and a machine of its hub,
+    /// one of everything. `OPENCHAMBER_SAMPLE` takes words for other states:
+    /// `idle` (nothing runs), `quiet` (nothing asks), `long` (a long machine
+    /// name), `usage` (the Usage page), and how the hub sees the machine:
+    /// `unreachable`, `refused`, `needs_update`, `checking` or `stale`.
     func loadSample() {
         let now = Date()
+        let flags = Set((ProcessInfo.processInfo.environment["OPENCHAMBER_SAMPLE"] ?? "").split(separator: " ").map(String.init))
+        if flags.contains("usage") { tab = .usage }
         let mac = ChamberServer(id: ChamberServer.localID, label: "This Mac", directURLs: [URL(string: "http://127.0.0.1:4097")!], relay: nil, token: "", headers: [:])
-        let remote = ChamberServer(id: "remote", label: "devbox", directURLs: [URL(string: "http://192.168.1.30:4097")!], relay: nil, token: "", headers: [:])
-        servers = [mac, remote]
+        let machineName = flags.contains("long") ? "SV5BHFC63 build server, second floor" : "SV5BHFC63"
+        let machine = ChamberServer(id: "sv5", label: machineName, directURLs: [], relay: nil, token: "", headers: [:], nodeID: "f3b16232c208")
+        servers = [mac, machine]
+        let reach = ["unreachable", "refused", "needs_update", "checking"].first(where: flags.contains) ?? "online"
+        var hubMark = MachineMark([
+            "id": "f3b16232c208", "name": machineName, "reach": reach, "route": reach == "online" ? "direct" : NSNull(),
+            "state": flags.contains("stale") ? "stale" : "partial",
+            "slots": reach == "online" ? ["total": 3, "busy": 1, "free": 2] : NSNull(),
+        ])
+        hubMark?.lastSeen = reach == "online" ? now : now.addingTimeInterval(-7_400)
+        hubMark?.error = reach == "unreachable" ? "connect ECONNREFUSED 192.168.1.30:4097" : nil
+        let busy = !flags.contains("idle"), asks = busy && !flags.contains("quiet")
 
         var local = ServerState(connection: .live)
+        // The hub lists its machine's sessions under `/nodes/<id>/…`.
         local.activity.apply(.sessionsListed([
             SessionInfo(id: "s1", title: "Fix notification title cache", directory: "/Users/me/projects/openchamber", parentID: nil, providerID: "claude-code", modelID: "claude-opus-5-5[1m]", agent: "build", variant: "xhigh"),
             SessionInfo(id: "s2", title: "Design the droplet", directory: "/Users/me/projects/openchamber-droplet", parentID: nil, providerID: "anthropic"),
+            SessionInfo(id: "w1", title: "API migration", directory: "/nodes/f3b16232c208/home/me/work/api", parentID: nil, providerID: "codex"),
         ]))
         local.activity.apply(.executionStarted(sessionID: "s1", at: now.addingTimeInterval(-252)))
         local.activity.apply(.promptDelivered(sessionID: "s1", messageID: "m1",
@@ -2703,11 +2721,19 @@ private extension OpenchamberDroplet {
         local.activity.apply(.stepEnded(sessionID: "s1", contextTokens: 412_000))
         local.activity.apply(.branchChanged(directory: "/Users/me/projects/openchamber", branch: "fix/title-cache"))
         local.activity.apply(.executionStarted(sessionID: "s2", at: now.addingTimeInterval(-48)))
-        local.activity.apply(.permissionAsked(PendingPermission(
-            id: "p1", sessionID: "s2", action: "bash",
-            resources: ["swift build -c release --product Openchamber"],
-            directory: "/Users/me/projects/openchamber-droplet"
-        )))
+        local.activity.apply(.executionStarted(sessionID: "w1", at: now.addingTimeInterval(-610)))
+        if asks {
+            local.activity.apply(.permissionAsked(PendingPermission(
+                id: "p1", sessionID: "s2", action: "bash",
+                resources: ["swift build -c release --product Openchamber"],
+                directory: "/Users/me/projects/openchamber-droplet"
+            )))
+        }
+        if !busy {
+            for id in ["s1", "s2", "w1"] {
+                local.activity.apply(.executionEnded(sessionID: id, outcome: .succeeded, at: now.addingTimeInterval(-3_600)))
+            }
+        }
         local.usage = [
             ProviderQuota(id: "claude", provider: "claude", name: "Claude", plan: "Max (5x)", windows: [
                 QuotaWindow(name: "5h", usedPercent: 3, windowSeconds: 18_000, resetAt: now.addingTimeInterval(15_660)),
@@ -2723,26 +2749,36 @@ private extension OpenchamberDroplet {
         ]
         local.models = ["claude-code/claude-opus-5-5[1m]": CatalogModel(name: "Opus 5.5", context: 1_000_000, output: 128_000)]
 
-        var work = ServerState(connection: .live)
-        work.activity.apply(.sessionsListed([SessionInfo(id: "w1", title: "API migration", directory: "/home/me/work/api", parentID: nil)]))
-        work.activity.apply(.executionStarted(sessionID: "w1", at: now.addingTimeInterval(-610)))
+        // The machine's own connection lists nothing: the hub speaks for it.
+        var work = ServerState(connection: hubMark?.connection ?? .offline)
+        work.mark = hubMark
+        work.route = hubMark?.routeDescription
         work.usage = [
             ProviderQuota(id: "codex", provider: "codex", name: "Codex", plan: "Pro", windows: [
                 QuotaWindow(name: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: now.addingTimeInterval(9_600)),
             ]),
+            ProviderQuota(id: "claude", provider: "claude", name: "Claude", plan: "Pro", windows: [
+                QuotaWindow(name: "5h", usedPercent: 62, windowSeconds: 18_000, resetAt: now.addingTimeInterval(7_200)),
+            ]),
         ]
-        serverStates = [mac.id: local, remote.id: work]
+        work.usageFetchedAt = now.addingTimeInterval(-7_400)
+        serverStates = [mac.id: local, machine.id: work]
         turnDiffs = ["s1": TurnDiff(files: 3, additions: 42, deletions: 7)]
         today = TodayStats(day: TodayStats.key(for: now), turns: 7, seconds: 6_120, answered: 3, lines: TurnDiff(files: 9, additions: 318, deletions: 96))
         days = Dictionary(uniqueKeysWithValues: [2.4, 0.5, 0.1, 3.1, 2.2, 3.6, 1.7].enumerated().map { index, hours in
             let day = TodayStats.key(for: now.addingTimeInterval(Double(index - 6) * 86_400))
             return (day, TodayStats(day: day, seconds: hours * 3_600))
         })
-        autoRuns["w1"] = AutoRun(sessionID: "w1", serverID: "remote", directory: "/home/me/work/api", until: now.addingTimeInterval(692), restore: "ask")
-        serverStates[mac.id]?.activity.apply(.workflowChanged(WorkflowRun(
-            id: "r1", parentSessionID: "s2", name: "Audit routes", state: .running,
-            phases: ["Read", "Check", "Report"], phase: 2, agents: 12, agentsDone: 5
-        )))
+        if busy {
+            autoRuns["w1"] = AutoRun(sessionID: "w1", serverID: ChamberServer.localID, directory: "/nodes/f3b16232c208/home/me/work/api",
+                                     until: now.addingTimeInterval(692), restore: "ask")
+        }
+        if asks {
+            serverStates[mac.id]?.activity.apply(.workflowChanged(WorkflowRun(
+                id: "r1", parentSessionID: "s2", name: "Audit routes", state: .running,
+                phases: ["Read", "Check", "Report"], phase: 2, agents: 12, agentsDone: 5
+            )))
+        }
         let pull = PullRef(owner: "openchamber", repo: "openchamber", number: 5412)
         sessionPulls = ["s1": [pull]]
         pullStates = PullStatus([
