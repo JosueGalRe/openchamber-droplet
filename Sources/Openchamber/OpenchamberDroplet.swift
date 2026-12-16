@@ -164,7 +164,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var clients: [String: OpenChamberClient] = [:]
     private var feeds: [String: Task<Void, Never>] = [:]
     private var usageRefreshes: [String: Task<Void, Never>] = [:]
-    private var resyncs: [String: Task<Void, Never>] = [:]
     private var ticker: AnyCancellable?
     private var serverPoll: AnyCancellable?
     private var sessionLookups: Set<String> = []
@@ -448,8 +447,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private func stopFeeds() {
         feeds.values.forEach { $0.cancel() }
         usageRefreshes.values.forEach { $0.cancel() }
-        resyncs.values.forEach { $0.cancel() }
-        resyncs = [:]
         textFlush?.cancel()
         textFlush = nil
         pendingText = [:]
@@ -513,76 +510,75 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     server.token = try await OpenChamberClient.issueToken(at: url, password: password)
                 }
                 let client = OpenChamberClient(server: server, route: route)
-                clients[server.id] = client
-                if !isLink { serverStates[server.id]?.route = route.description }
-                setConnection(.connecting, for: server.id)
-                let sessions = try await resync(client, serverID: server.id, isLink: isLink)
                 let id = server.id
-                // A run waiting for approval says nothing until it changes. The hub
-                // lists This Mac's runs only, and one folder of a machine's beside
-                // them is refused: each machine's own connection asks for its own.
-                let directories = Array(Set(sessions.map(\.directory).filter { !$0.isEmpty && MachinePath.split($0) == nil }))
-                Task { [weak self] in
-                    if let runs = try? await client.workflows(directories: directories) { self?.apply(.workflowsListed(runs), from: id) }
-                }
-                if !isLink {
-                    // Turns already running have steps and words the stream will not repeat.
-                    for (id, activity) in serverStates[server.id]?.activity.activity ?? [:] where activity.isBusy {
-                        lookUpTurn(forSession: id)
-                    }
-                    // OpenCode reads its catalog through a project; the most recent
-                    // session's is one it has open. Without it, sessions show model ids.
-                    if let directory = sessions.first(where: { MachinePath.split($0.directory) == nil })?.directory, !directory.isEmpty {
-                        Task { [weak self] in
-                            if let models = try? await client.models(directory: directory) { self?.serverStates[id]?.models = models }
-                        }
-                    }
-                    Task { [weak self] in
-                        guard let names = try? await client.projects() else { return }
-                        self?.serverStates[id]?.activity.learnProjects(names)
-                        self?.publish()
-                    }
-                }
+                clients[id] = client
+                if !isLink { serverStates[id]?.route = route.description }
+                setConnection(.connecting, for: id)
+                // The snapshot is read once the stream is ready, so what happens
+                // in between is on the stream; the hub replays nothing without a cursor.
                 let stream = try await client.events(after: lastEventID)
+                let (frames, feed) = AsyncThrowingStream<EventFrame, Error>.makeStream()
+                let forward = Task {
+                    do {
+                        for try await frame in stream { feed.yield(frame) }
+                        feed.finish()
+                    } catch {
+                        feed.finish(throwing: error)
+                    }
+                }
+                func readAgain(after delay: Duration) -> Task<Void, Never> {
+                    Task {
+                        try? await Task.sleep(for: delay)
+                        if !Task.isCancelled { feed.yield(.resync(eventID: nil, at: Date())) }
+                    }
+                }
                 let uiFeed = Task { [weak self] in await self?.runUIFeed(client, serverID: id) }
                 // The hub keeps a machine it reaches only through the relay for five
                 // minutes after a list read; reading it every four keeps it.
-                let renewal = server.isLocal && servers.contains(where: \.isMachine) ? Task { [weak self] in
+                let renewal = server.isLocal && servers.contains(where: \.isMachine) ? Task {
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(240))
-                        guard let self, !Task.isCancelled, clients[id] === client else { return }
-                        _ = try? await listSessions(client, serverID: id)
+                        if !Task.isCancelled { feed.yield(.resync(eventID: nil, at: Date())) }
                     }
                 } : nil
+                var retry: Task<Void, Never>?
                 defer {
+                    forward.cancel()
                     uiFeed.cancel()
                     renewal?.cancel()
-                    resyncs[id]?.cancel()
-                    resyncs[id] = nil
+                    retry?.cancel()
                     serverStates[id]?.uiConnectionID = nil
-                }
-                for runner in [server.id] + (server.isLocal ? servers.filter { places.viaHub($0.id) }.map(\.id) : []) {
-                    refreshUsage(on: runner, ifOlderThan: 60)
                 }
                 // shortcut: a feed that fell back to the relay stays on it until
                 // the stream drops; it does not probe for the direct address coming back.
-                for try await frame in stream {
+                try await Self.follow(frames, read: { connecting in
+                    do {
+                        let (sessions, complete) = try await resync(client, serverID: id, isLink: isLink, connecting: connecting)
+                        retry?.cancel()
+                        // A server still settling says so, and is read again shortly.
+                        retry = complete ? nil : readAgain(after: .seconds(5))
+                        if connecting { readOnConnect(client, server: server, sessions: sessions, isLink: isLink) }
+                    } catch {
+                        if connecting || error is CancellationError { throw error }
+                        host?.log.info("\(server.label): reread failed: \(error.localizedDescription)")
+                        retry?.cancel()
+                        retry = readAgain(after: .seconds(5))
+                    }
+                }, take: { frame in
                     switch frame {
-                    case let .ready(replayReset):
+                    case .ready:
                         // Only now did the server take the socket: one that
                         // refuses it has to keep backing off.
                         backoff = 2
                         wait = 2
-                        setConnection(.live, for: server.id)
-                        if replayReset { try await resync(client, serverID: server.id, isLink: isLink) }
+                        setConnection(.live, for: id)
                     case let .event(event, eventID):
                         if let eventID { lastEventID = eventID }
-                        if let event, !isLink || event.hubLeavesOut { apply(event, from: server.id) }
-                    case let .resync(eventID):
+                        if let event, !isLink || event.hubLeavesOut { apply(event, from: id) }
+                    case let .resync(eventID, _):
                         if let eventID { lastEventID = eventID }
-                        scheduleResync(client, serverID: server.id)
                     }
-                }
+                })
             } catch OpenChamberError.unauthorized {
                 // OpenChamber Desktop renews its tokens: take the current one.
                 // One the droplet issued itself (fresh has none) is issued
@@ -650,48 +646,106 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return .relay(tunnel)
     }
 
-    /// Reads what the server lists and what waits on it. A side link takes
-    /// only its pages, and lists its sessions for the folders its workflow
-    /// runs are asked for by.
-    @discardableResult
-    private func resync(_ client: OpenChamberClient, serverID: String, isLink: Bool) async throws -> [SessionInfo] {
-        let seed = try await client.seed()
-        guard isLink else {
-            apply(seed, from: serverID)
-            let sessions = try await listSessions(client, serverID: serverID)
-            if serverID == ChamberServer.localID { loadMachineCatalogs(client, sessions: sessions) }
-            return sessions
-        }
-        if case let .seeded(_, _, _, pages, _) = seed { apply(.pagesListed(pages), from: serverID) }
-        return try await client.recentSessions().sessions
-    }
-
-    /// Many of the hub's signals come at once: one read answers them all.
-    private func scheduleResync(_ client: OpenChamberClient, serverID: String) {
-        guard resyncs[serverID] == nil else { return }
-        resyncs[serverID] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard let self, !Task.isCancelled else { return }
-            resyncs[serverID] = nil
-            guard clients[serverID] === client else { return }
-            do { try await resync(client, serverID: serverID, isLink: false) } catch {
-                host?.log.info("\(serverID): resync failed: \(error.localizedDescription)")
+    /// Takes a server's frames in order, and reads its snapshot when the stream
+    /// is ready and when a frame asks for it. Frames that come in during a read
+    /// wait behind it and land on top of it, and the signals that came in
+    /// during one read get one more read between them, not one each.
+    static func follow(
+        _ frames: AsyncThrowingStream<EventFrame, Error>,
+        read: (_ connecting: Bool) async throws -> Void,
+        take: (EventFrame) -> Void
+    ) async throws {
+        var lastRead = Date.distantPast
+        for try await frame in frames {
+            if case .ready = frame {
+                lastRead = Date()
+                try await read(true)
+            }
+            take(frame)
+            if case let .resync(_, at) = frame, at > lastRead {
+                lastRead = Date()
+                try await read(false)
             }
         }
+    }
+
+    /// What a new connection reads once, after its first snapshot.
+    private func readOnConnect(_ client: OpenChamberClient, server: ChamberServer, sessions: [SessionInfo], isLink: Bool) {
+        let id = server.id
+        // A run waiting for approval says nothing until it changes. The hub
+        // lists This Mac's runs only, and one folder of a machine's beside
+        // them is refused: each machine's own connection asks for its own.
+        let directories = Array(Set(sessions.map(\.directory).filter { !$0.isEmpty && MachinePath.split($0) == nil }))
+        Task { [weak self] in
+            guard let runs = try? await client.workflows(directories: directories), let self, clients[id] === client else { return }
+            apply(.workflowsListed(runs), from: id)
+        }
+        if !isLink {
+            // Turns already running have steps and words the stream will not repeat.
+            for (session, activity) in serverStates[id]?.activity.activity ?? [:] where activity.isBusy {
+                lookUpTurn(forSession: session)
+            }
+            // OpenCode reads its catalog through a project; the most recent
+            // session's is one it has open. Without it, sessions show model ids.
+            if let directory = sessions.first(where: { MachinePath.split($0.directory) == nil })?.directory, !directory.isEmpty {
+                Task { [weak self] in
+                    guard let models = try? await client.models(directory: directory), let self, clients[id] === client else { return }
+                    serverStates[id]?.models = models
+                }
+            }
+            Task { [weak self] in
+                guard let names = try? await client.projects(), let self, clients[id] === client else { return }
+                serverStates[id]?.activity.learnProjects(names)
+                publish()
+            }
+        }
+        for runner in [id] + (server.isLocal ? servers.filter { places.viaHub($0.id) }.map(\.id) : []) {
+            refreshUsage(on: runner, ifOlderThan: 60)
+        }
+    }
+
+    /// Reads what the server lists and what waits on it, and whether that was
+    /// all of it. A side link takes only its pages, and lists its sessions
+    /// for the folders its workflow runs are asked for by.
+    private func resync(_ client: OpenChamberClient, serverID: String, isLink: Bool, connecting: Bool) async throws -> (sessions: [SessionInfo], complete: Bool) {
+        let seed = try await client.seed()
+        try ensureCurrent(client, serverID)
+        guard case let .seeded(busy, _, _, pages, complete) = seed else { throw OpenChamberError.invalidResponse }
+        guard isLink else {
+            apply(seed, from: serverID)
+            // Nothing could be heard before the feed connected: a turn already
+            // running when it did starts its quiet clock now, not at the turn's start.
+            if connecting { for id in busy.keys { lastHeard[id] = Date() } }
+            let sessions = try await listSessions(client, serverID: serverID)
+            if serverID == ChamberServer.localID { loadMachineCatalogs(client, sessions: sessions) }
+            return (sessions, complete)
+        }
+        apply(.pagesListed(pages), from: serverID)
+        let sessions = try await client.recentSessions().sessions
+        try ensureCurrent(client, serverID)
+        return (sessions, true)
+    }
+
+    /// A read that outlived its connection lands nowhere.
+    private func ensureCurrent(_ client: OpenChamberClient, _ serverID: String) throws {
+        try Task.checkCancellation()
+        guard clients[serverID] === client else { throw CancellationError() }
     }
 
     /// Each machine's model names and project names, read through the hub
     /// in one of its folders, once it has answered.
     private func loadMachineCatalogs(_ hub: OpenChamberClient, sessions: [SessionInfo]) {
+        let hubID = ChamberServer.localID
         for machine in servers where places.viaHub(machine.id) && serverStates[machine.id]?.models.isEmpty == true {
             guard let node = machine.nodeID,
                   let directory = sessions.first(where: { MachinePath.split($0.directory)?.nodeID == node })?.directory else { continue }
             Task { [weak self] in
-                guard let models = try? await hub.models(directory: directory), !models.isEmpty else { return }
-                self?.serverStates[machine.id]?.models = models
-                guard let names = try? await hub.projects(directory: directory) else { return }
-                self?.serverStates[ChamberServer.localID]?.activity.learnProjects(names)
-                self?.publish()
+                guard let models = try? await hub.models(directory: directory), !models.isEmpty,
+                      let self, clients[hubID] === hub else { return }
+                serverStates[machine.id]?.models = models
+                guard let names = try? await hub.projects(directory: directory), clients[hubID] === hub else { return }
+                serverStates[hubID]?.activity.learnProjects(names)
+                publish()
             }
         }
     }
@@ -701,6 +755,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// sees each machine.
     private func listSessions(_ client: OpenChamberClient, serverID: String) async throws -> [SessionInfo] {
         let (sessions, marks) = try await client.recentSessions()
+        try ensureCurrent(client, serverID)
         let asking = serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? []
         for id in Set(asking).subtracting(sessions.map(\.id)) {
             apply(.sessionChanged(SessionChange(sessionID: id, isArchived: true)), from: serverID)
@@ -757,7 +812,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if let id = event.sessionID { lastHeard[id] = now }
         // Nothing could be heard before the feed connected: a turn already
         // running when it did starts its quiet clock now, not at the turn's start.
-        if case let .seeded(busy, _, _, _, _) = event { for id in busy.keys { lastHeard[id] = now } }
+        if case let .seeded(busy, _, _, _, _) = event { for id in busy.keys where lastHeard[id] == nil { lastHeard[id] = now } }
         switch event {
         case .heard:
             return

@@ -16,6 +16,7 @@
 - Said again why OpenChamber's safety net held a request, which OpenChamber 2.10 sends with the request itself.
 - Kept a card's buttons answering their request after the droplet read what waits again. Dropped files only on sessions known to run on this Mac, and turned auto-approval on only in a session's known folder.
 - Turned auto-approval back off through the machine itself when This Mac's hub is down at the end of the quarter hour.
+- Read what a server lists and waits on once its stream is open, one read at a time, so nothing said in between is lost and an older read no longer brings back a request already answered.
 
 ## [1.2.0] - 2026-12-11
 

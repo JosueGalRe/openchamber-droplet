@@ -485,7 +485,8 @@ enum EventFrame: Sendable {
     case event(ActivityEvent?, eventID: String?)
     /// This Mac's hub joined, lost or re-read a machine's stream, or settled
     /// what its sessions wait on: statuses and lists have to be read again.
-    case resync(eventID: String?)
+    /// `at` is when it came in: a read that started after it answers it.
+    case resync(eventID: String?, at: Date)
 }
 
 actor OpenChamberClient {
@@ -967,7 +968,7 @@ actor OpenChamberClient {
             let eventID = object["eventId"] as? String
             let type = (object["payload"] as? [String: Any])?["type"] as? String
             if keepsMachines, type == "openchamber:node-stream" || type == "openchamber:session-statuses-ready" {
-                return .resync(eventID: eventID)
+                return .resync(eventID: eventID, at: Date())
             }
             let payload = !keepsMachines && isOnMachine(object["directory"] as? String ?? "") ? nil : object["payload"] as? [String: Any]
             let event = payload.flatMap { ActivityWire.event(from: $0, now: Date()) }

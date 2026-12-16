@@ -76,7 +76,7 @@ import Testing
     for payload in [#"{"type":"openchamber:node-stream","properties":{"nodeId":"f3b16232c208","state":"connected","wasReady":false}}"#,
                     #"{"type":"openchamber:session-statuses-ready","properties":{"nodeId":"f3b16232c208"}}"#] {
         let frame = #"{"type":"event","eventId":"9","directory":"global","payload":"# + payload + "}"
-        guard case let .resync(eventID) = OpenChamberClient.frame(from: frame, keepsMachines: true) else {
+        guard case let .resync(eventID, _) = OpenChamberClient.frame(from: frame, keepsMachines: true) else {
             Issue.record("expected a resync for \(payload)")
             continue
         }
@@ -193,6 +193,29 @@ private struct Places {
     #expect(!places.viaHub(Places.sv5.id))
     #expect(places.speaker(of: "w2") == Places.sv5.id)
     #expect(places.runner(of: "w2") == Places.sv5.id)
+}
+
+@Test @MainActor func theFeedReadsWhenTheStreamIsReadyAndWhatComesInMeanwhileLandsOnTop() async throws {
+    let (frames, feed) = AsyncThrowingStream<EventFrame, Error>.makeStream()
+    feed.yield(.ready(replayReset: false))
+    // A signal from before the last read began is answered by it.
+    feed.yield(.resync(eventID: "0", at: .distantPast))
+    var log: [String] = []
+    try await OpenchamberDroplet.follow(frames, read: { connecting in
+        log.append(connecting ? "read on connect" : "read again")
+        guard connecting else { return }
+        // While the first read is out: an answer, then a burst of signals.
+        feed.yield(.event(.permissionSettled(sessionID: "s1", requestID: "p1"), eventID: "1"))
+        feed.yield(.resync(eventID: "2", at: Date()))
+        feed.yield(.resync(eventID: "3", at: Date()))
+        feed.finish()
+    }, take: { frame in
+        switch frame {
+        case .ready: log.append("live")
+        case let .event(_, id), let .resync(id, _): log.append("frame \(id ?? "-")")
+        }
+    })
+    #expect(log == ["read on connect", "live", "frame 0", "frame 1", "frame 2", "read again", "frame 3"])
 }
 
 @Test func filesAndAutoApprovalGoOnlyWhereTheSessionIsKnownToBe() {
