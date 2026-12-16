@@ -9,10 +9,17 @@ the notch, the shelf, the lock screen and the menu bar.
 
 - Droplet id: `openchamber`. It is also `OpenchamberDroplet.id` in Swift and `id` in `droplet.json`; the three must agree or the loader refuses the bundle.
 - Swift product: `Openchamber`, a dynamic library. The harness target is `OpenchamberHarness`.
-- SDK checkout: `/Users/josuegalre/projects/personal/droppykit` (DroppyKit 1.30.0). Docs online: https://getdroppy.app/docs/droppykit
+- SDK checkout: `/Users/josuegalre/projects/personal/droppykit` (DroppyKit 1.36.0). Docs online: https://getdroppy.app/docs/droppykit
 - Host: Droppy 15.3 or later, which runs an unsigned bundle once its user approves that build under Settings, Store, Local droplets and asks again each time it opens, or the free Droppy Playground (https://getdroppy.app/download/playground), which loads unsigned bundles without asking.
 
 ## The loop
+
+Start with `droppykit lint` for quick design feedback. For a focused preview,
+use `droppykit run -- --page shelf-widget --shot-height 2400 --appearance dark --shots ./shots/dark`.
+Repeat with `light` in a different folder. The MCP equivalent is
+`droppykit_shots` with `pages: ["shelf-widget"]`, `shot_height: 2400` and
+`appearance: "dark"`. Inspect the light and dark states, long labels,
+empty state, keyboard focus and every supported size.
 
 Every change goes through all of this, in order. A droplet can compile,
 validate and then draw nothing, so a green build is not the end.
@@ -165,8 +172,10 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   never budget an inset. Pass `header: .standard` only when the widget starts with
   `ShelfWidgetHeader`. Build the content from `ShelfWidgetScaffold`, `ShelfWidgetHeader` (it
   wraps beside the camera by itself), `ShelfWidgetRows` (whole rows, then "N more"),
-  `ShelfWidgetValueRow`, `ShelfWidgetControlRow`, `ShelfWidgetRing`, `ShelfWidgetReadout`,
-  `ShelfWidgetEmptyState`, `DroppyShelfTextField` and `DropletWidgetComposition { single } split: { split }`.
+  `ShelfWidgetValueRow`, `ShelfWidgetControlRow`, `ShelfWidgetRecessedCard`,
+  `ShelfWidgetOptionCard`, `ShelfWidgetCardGrid`, `ShelfWidgetRing`,
+  `ShelfWidgetReadout`, `ShelfWidgetEmptyState`, `DroppyShelfTextField` and
+  `DropletWidgetComposition { single } split: { split }`.
   Branch on `layout.mode` and `layout.density`, never on a width; read every number from
   `layout.metrics` (`DroppyWidgetMetrics`) and every font from `.droppyWidgetText(_:)`. A plain
   `Button` is the wash already. Pause timers with `DroppyWidgetTimeline` or
@@ -190,7 +199,7 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   classic header (`minAPI` 1.21.0). On the camera island (1.22.0) the context is an island card's
   (`.dynamicIsland`, `usesIslandCurvature`) and still carries the wrap: read `notchWrap`, never
   the surface.
-- **Every control in a widget is Droppy's flat wash.** `DroppyWashCircleButtonStyle` for a
+- **Standard shelf actions use Droppy's flat wash.** `DroppyWashCircleButtonStyle` for a
   symbol, `DroppyWashPillButtonStyle` for a label, `.neutral` for everything but the one action
   the widget is for, which takes `.accent(color)`. A header row's control is 28pt wherever the
   row is, wrapped or not, so a header's buttons are one size on every Mac
@@ -206,8 +215,8 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   your own (`minAPI` 1.21.0 for the disc and the pill, 1.22.0 for `DroppyWashSize`,
   `washControlSize`, the choice pills, the stretched pill and the menu disc). A widget with controls takes no clicks mid-spring:
   `.allowsHitTesting(!context.isShelfTransitioning)` at its root.
-  Not buttons: tiles that are the widget's content keep their look, a live activity row keeps
-  `DroppyLiveActivityControlStyle`, and a settings pane uses native macOS controls.
+  Content tiles, media transport and dedicated recording controls keep their own treatment.
+  Settings and popovers use the SDK's Settings controls. Keep the shelf wash on the shelf.
 - **Every menu, dropdown, dialog and popover is Droppy's (DroppyKit 1.30.0).** Droppy's options
   morph out of their button into one menu, the Liquid menu, and a droplet uses the same one:
   the "..." button is `DropletOptionsButton`, any other menu `DroppyKitLiquidMenuButton`, a
@@ -225,10 +234,20 @@ package pins; `droppykit update` moves both to the newest release. A build that 
   `isSelected` (Droppy draws its checkmark at the trailing edge), a row that deletes is
   `isDestructive` and asks first, a submenu is `children`. Leave `attachment` at `.automatic`:
   on the shelf Droppy opens the menu away from the notch or the island.
+  Keep related menu actions together in one options button. Give a custom
+  popover a width and pass its model explicitly. For fields, set
+  `acceptsKeyboardInput: true`. The host draws one frosted surface, so add no
+  second material or shell. On Cancel, Escape or a missing presenter,
+  leave the data unchanged. Check focus and dismissal in Playground.
 - **Your icon follows the user's icon style by itself.** Droppy draws the compiled icon in
   Default, Clear or Tinted, light or dark; design its `dark` and `tinted` fills in Icon
   Composer and change nothing in code. A view that must match reads the `\.droppyIconStyle`
   environment value and falls back to `DroppyIconStyleObserver.shared.style` (`minAPI` 1.21.0).
+- **Command Center can host the shelf widget.** Check the shared layout at
+  the available tile sizes. Adopt `CommandCenterTileProviding` for custom
+  tiles, detail popovers or menu bar live status. Use the host’s action,
+  toggle, slider, metric or list template where it fits. Check each declared
+  size, gallery previews and edit mode. Let Droppy present detail content.
 - **The menu bar extra is Droppy's.** Conform to `MenuBarExtraProviding` and never create an
   `NSStatusItem` yourself: Droppy shows the extra as a tile in its Command Center (the panel
   under Droppy's menu bar icon) and cannot order, hide or remove an item it did not create.
@@ -261,10 +280,31 @@ package pins; `droppykit update` moves both to the newest release. A build that 
 - **No `main.swift`.** The harness entry is `@main` in
   `Sources/OpenchamberHarness/OpenchamberHarness.swift`, and a file named `main.swift` cannot
   coexist with `@main`.
-- **Look like Droppy, not like a guest.** Surfaces are dark. Foreground colours come from
+- **Follow the host appearance.** Notch and island glyphs stay white. Match adaptive shelf
+  ink with `.droppyWidgetText(_:)`. Other foreground colours come from
   `AdaptiveColors`, spacing from `DroppySpacing`, radii from `DroppyRadius` with
-  `style: .continuous`. No borders or outlines, no gradients, no ALL-CAPS labels, sentence
-  case everywhere, and never paint your own background on a widget. Never repeat the page
+  `style: .continuous`. For recessed cards inside a widget, use `ShelfWidgetRecessedCard`,
+  `ShelfWidgetOptionCard`, and `ShelfWidgetCardGrid` (`AdaptiveColors.recessedCardFill`:
+  `4.2%` rest, `6.8%` hover, `8.2%` active, `9.5%` pressed; optional calm `16%` flat
+  `accentTint:` wash via `AdaptiveColors.recessedCardAccentWash`; `16pt` solo / `14pt`
+  paired corners; `8pt` solo / `6pt` paired spacing). Zero card outlines (`.strokeBorder`),
+  zero card gradients, zero `Circle()` icon badges behind SF Symbols, zero cheap percentage
+  pill badges, capsule wash buttons, never ALL-CAPS text (always sentence case), and never
+  paint your own background on a widget root. Every empty, idle, disconnected, permission,
+  not-installed, or setup state inside a widget MUST use `ShelfWidgetEmptyState` (or the
+  same borderless recessed dark card with `recessedCardFill(.rest)`, `16pt` solo / `14pt`
+  paired corners) centered both horizontally and vertically (`VStack(alignment: .center, spacing: 6)`
+  with bare 20-22pt SF Symbol, centered semibold sentence-case title, centered muted subtitle
+  with `.multilineTextAlignment(.center)`, and optional compact 28pt capsule CTA right below,
+  inside `.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)` with even
+  breathing room top and bottom - never left-aligned and never with a `Spacer` pushing actions
+  to the bottom edge). In paired or multi-widget shelves, pass
+  `hidesHeaderWhenPaired: true` and `contextMenuItems:` on `ShelfWidgetScaffold` (or
+  `hidesWhenPaired: true` on `ShelfWidgetHeader` with `.dropletContextMenu(_:items:)`) to
+  omit redundant per-widget title header strips while preserving cutout clearance and
+  exposing hidden actions in the right-click context menu. Keep strict `>= +5pt` clearance
+  under the physical MacBook camera notch and Camera Island pill floor in both solo and
+  paired mounts; never overlap or interfere with either cutout. Never repeat the page
   header in a settings pane: Droppy already shows the droplet's icon, name, summary and maker
   above it, so the pane starts with its first setting (the Store refuses a pane that shows the
   droplet's own icon or its name as a title). Settings panes are rooted
@@ -314,7 +354,7 @@ Read these before guessing at an API. They are on disk, in the SDK checkout.
 
 | `surfaces` value in droplet.json | Conform to | Shot |
 | --- | --- | --- |
-| `shelf-widget` | `ShelfWidgetProviding` | `shelf-widget.png` |
+| `shelf-widget` | `ShelfWidgetCompositionProviding` or `ShelfWidgetProviding` | `shelf-widget.png` |
 | `live-activity` | `LiveActivityProviding` | `live-activity.png` |
 | `expanded-surface` | `ExpandedSurfaceProviding` | `expanded-surface.png` |
 | `settings-pane` | `SettingsPaneProviding` | `settings-pane.png` |
@@ -325,6 +365,30 @@ Read these before guessing at an API. They are on disk, in the SDK checkout.
 `overview.png` shows the identity card with a verdict pill per surface, `capabilities.png`
 the capability switches, `preferences.png` every stored value, and `activity.png` every host
 call in order, refused ones marked.
+
+## Integrations
+
+These are capabilities. Declare only what the droplet uses under
+`capabilities` in `droplet.json`. Explain each one in `capabilityReasons`
+so the reason appears under **What it can do**. Keep the pane focused on
+settings. The host supplies the page title and permission controls.
+
+| Capability | Provider or service | Shot |
+| --- | --- | --- |
+| `command-center` | `CommandCenterTileProviding` | `command-center.png` |
+| `thunderstorm` | `ThunderstormProviding` | `thunderstorm.png` |
+| `file-tray-actions` | `FileTrayActionProviding` | `power-ups.png` |
+| `clipboard-actions` | `ClipboardActionProviding` | `power-ups.png` |
+| `transform-actions` | `TransformActionProviding` | `power-ups.png` |
+| `lock-screen` | `LockScreenWidgetProviding` | `lock-screen.png` |
+| `companion-widgets` | `CompanionWidgetProviding` | `power-ups.png` |
+| `desktop-backdrop` | `host.desktopBackdrop` | `desktop-backdrop.png` |
+| `ai` | `host.ai` | `host-ai.png` |
+
+Use DroppyKit's action, toggle, metric, list or slider template for each
+Command Center tile. Pass `context.target` through unchanged. Disable
+actions during editing and gallery previews. Pause expensive work while
+`context.isLive` is false. Use the same state as the shelf widget.
 
 ## Done means
 
@@ -426,16 +490,22 @@ Full rules: `/Users/josuegalre/projects/personal/droppykit/Sources/DroppyKit/Doc
   `Text("Title").font(.headline)`.
 - A boolean is a `DropletToggleRow`, never a two-option picker or a segmented
   control.
-- A glyph (`icon:`) on every row of a card or on none.
-- A subtitle is one short sentence.
-- Buttons are `.bordered`, `.borderedProminent` or `.borderless`. The shelf's
-  glass styles (`DroppyGlassButtonStyle`, `DroppyQuietButtonStyle`,
-  `DroppyAccentButtonStyle`, `DroppyCircleButtonStyle`) never go on a settings
-  page.
-- Native `TextField` and `SecureField`, sentence case everywhere, and no page
-  header of your own.
+- Keep row titles free of leading symbols. Put an icon on each picker
+  option with `settingsUnifiedSegmentLabel(icon:title:isSelected:)`.
+- Keep subtitles to one short sentence. Describe capabilities in
+  `droplet.json` under `capabilityReasons`. Droppy shows What it can do.
+- Settings buttons inherit `DropletSettingsButtonStyle`. Use
+  `.dropletSettingsButton(prominent: true)` for a primary action and
+  `.borderless` for an inline secondary action. Respect Flat buttons and
+  Reduce Transparency. Avoid explicit `.bordered`, `.borderedProminent`,
+  shelf wash or hand-drawn glass.
+- Use native `TextField` and `SecureField` with `.dropletGlassTextField()`.
+  Keep sentence case and leave the page header to Droppy.
 
 ## Shelf widget height
+
+For `makeWidgetContent`, declare each layout's content height only. The
+host owns the padding. The following applies to classic `makeWidgetView`.
 
 `context.contentInsets` is 8 on every edge for a solo card under the notch
 (DroppyKit 1.20.1), and 0 on every edge for a solo card on the island and the
