@@ -812,6 +812,7 @@ private struct SessionHero: View {
                     .font(.system(size: compact ? 14 : 15, weight: .semibold))
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(1)
+                    .accessibilityValue(droplet.origin(ofSession: sessionID)?.spoken ?? "")
                 SessionMarks(droplet: droplet, sessionID: sessionID)
                 Spacer(minLength: DroppySpacing.md)
                 if let run = droplet.autoRuns[sessionID] {
@@ -984,6 +985,8 @@ private struct SessionLine: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            // A one-line row has no room for its machine.
+            .accessibilityValue(oneLine ? droplet.origin(ofSession: sessionID)?.spoken ?? "" : "")
             .sessionPreview(droplet, id: sessionID)
             if context.isNarrow {
                 VStack(alignment: .trailing, spacing: 2) {
@@ -1121,6 +1124,7 @@ private struct ApprovalView: View {
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(1)
                     .layoutPriority(1)
+                StaleMark(droplet: droplet, sessionID: permission.sessionID)
                 Spacer(minLength: DroppySpacing.xs)
                 if !context.isNarrow || status != nil {
                     Text(verbatim: status?.rawValue ?? meta)
@@ -1226,10 +1230,13 @@ private struct FormView: View {
             let status = droplet.actions[.form(form.id)]
             let meta = [droplet.serverLabel(forSession: form.sessionID), session?.title ?? "A session asks", session?.project]
                 .compactMap { $0 }.joined(separator: " · ")
-            Text(verbatim: status?.rawValue ?? meta)
-                .font(.system(size: 12))
-                .foregroundStyle(status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
-                .lineLimit(1)
+            HStack(spacing: DroppySpacing.xsm) {
+                Text(verbatim: status?.rawValue ?? meta)
+                    .font(.system(size: 12))
+                    .foregroundStyle(status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
+                    .lineLimit(1)
+                StaleMark(droplet: droplet, sessionID: form.sessionID)
+            }
                 .onTapGesture { droplet.focus(form.sessionID) }
                 .accessibilityAction(named: "Expand session") { droplet.focus(form.sessionID) }
                 .sessionPreview(droplet, id: form.sessionID)
@@ -1260,6 +1267,7 @@ private struct SessionMarks: View {
     @State private var hovered: PullMark?
 
     var body: some View {
+        StaleMark(droplet: droplet, sessionID: sessionID)
         if droplet.pinnedSessionID == sessionID {
             Image(systemName: "pin.fill")
                 .font(.system(size: 11))
@@ -1288,6 +1296,23 @@ private struct SessionMarks: View {
                 let group = groups.first { $0.mark == hovered } ?? first
                 PullDetail(mark: group.mark, pulls: group.pulls, states: droplet.pullStates, presenting: droplet.presenting)
             }
+        }
+    }
+}
+
+/// A session at work or asking something on a machine the hub cannot vouch
+/// for: what it shows is what the hub last heard, said quietly, never as a failure.
+private struct StaleMark: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let sessionID: String
+
+    var body: some View {
+        if let note = droplet.staleNote(forSession: sessionID) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                .help(note)
+                .accessibilityLabel(note)
         }
     }
 }
@@ -1564,14 +1589,32 @@ private struct TodayPage: View {
                 ForEach(droplet.servers.prefix(context.isNarrow ? 2 : 4)) { server in
                     let state = droplet.serverStates[server.id]
                     let connection = state?.connection ?? .connecting
+                    let relay = connection == .live && state?.isRelayed == true ? "relay" : nil
+                    let machine = droplet.machineStatus(server.id)
                     HStack(spacing: 5) {
-                        Circle().fill(connection.color).frame(width: 6, height: 6)
-                        Text(verbatim: [server.label, connection == .live && state?.isRelayed == true ? "relay" : nil].compactMap { $0 }.joined(separator: " · "))
+                        Circle().fill(machine?.color ?? connection.color).frame(width: 6, height: 6)
+                        if let machine {
+                            // How long since it was seen gives way first, then words; the state
+                            // stays, and a long name is what gets cut.
+                            ViewThatFits(in: .horizontal) {
+                                Text(verbatim: [server.label, machine.summary(now: Date()), relay].compactMap { $0 }.joined(separator: " · "))
+                                Text(verbatim: "\(server.label) · \(machine.summary(now: nil))")
+                                HStack(spacing: 0) {
+                                    Text(verbatim: server.label).truncationMode(.middle)
+                                    Text(verbatim: " · \(machine.word)").fixedSize()
+                                }
+                            }
+                        } else {
+                            Text(verbatim: [server.label, relay].compactMap { $0 }.joined(separator: " · "))
+                        }
                     }
                     .font(.system(size: 11.5))
                     .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                     .lineLimit(1)
-                    .help(connection.label(relayed: state?.isRelayed == true))
+                    .help(machine?.sentence(machine: server.label) ?? connection.label(relayed: state?.isRelayed == true))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(server.label)
+                    .accessibilityValue(machine?.sentence(machine: server.label) ?? connection.label(relayed: state?.isRelayed == true))
                 }
             }
         }
@@ -1666,6 +1709,19 @@ extension OpenchamberDroplet.Connection {
         case .connecting, .failed: return .orange
         case .offline: return .red
         case .noServers: return .secondary
+        }
+    }
+}
+
+extension MachineStatus {
+    /// The same dots as a server's connection; yellow for a list that may be behind.
+    var color: Color {
+        switch self {
+        case .online: .green
+        case .staleList: .yellow
+        case .checking, .needsUpdate: .orange
+        case .unreachable, .refused: .red
+        case .hubDown: .secondary
         }
     }
 }
@@ -2002,6 +2058,14 @@ private struct SessionDetail: View {
                 }
             }
             footer(activity)
+            if let origin = droplet.origin(ofSession: sessionID) {
+                // Where it runs, and how the hub sees that machine when it cannot vouch for what is above.
+                Text(verbatim: ["On \(origin.machine)", origin.status.flatMap { $0.isOutOfDate ? $0.summary(now: Date()) : nil }]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                    .lineLimit(1)
+            }
         }
         .padding(16)
         .frame(width: 340, alignment: .leading)
@@ -2104,6 +2168,7 @@ struct SessionFocus: View {
                     .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
                 }
                 .lineLimit(1)
+                StaleMark(droplet: droplet, sessionID: id)
                 Spacer(minLength: DroppySpacing.md)
                 if let run = droplet.autoRuns[id] {
                     AutoRunBadge(droplet: droplet, run: run)
@@ -2388,6 +2453,14 @@ private struct UsageDetail: View {
                     Button { droplet.refreshUsage(ifOlderThan: 0) } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless)
                         .help("Refresh")
+                }
+                // A machine the hub cannot hear keeps the numbers of its last read.
+                if let serverID = provider.serverID, let machine = droplet.machineStatus(serverID), machine.isUnheard {
+                    let read = droplet.serverStates[serverID]?.usageFetchedAt
+                    Text(verbatim: [read.map { "As of \($0.formatted(date: .omitted, time: .shortened))" }, machine.summary(now: timeline.date)]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(provider.windows) { window in
                     VStack(alignment: .leading, spacing: 6) {
@@ -3030,11 +3103,12 @@ struct OpenchamberSettings: View {
                 DropletSettingsCard {
                     ForEach(droplet.servers) { server in
                         let connection = droplet.serverStates[server.id]?.connection ?? .connecting
+                        let machine = droplet.machineStatus(server.id)
                         DropletControlRow(title: server.label, infoTip: tip(for: server)) {
                             // A dot and a word, the way System Settings shows a network's state.
                             HStack(spacing: DroppySpacing.xsm) {
-                                Circle().fill(connection.color).frame(width: 7, height: 7)
-                                Text(connection.label(relayed: droplet.serverStates[server.id]?.isRelayed == true))
+                                Circle().fill(machine?.color ?? connection.color).frame(width: 7, height: 7)
+                                Text(verbatim: machine?.summary(now: Date()) ?? connection.label(relayed: droplet.serverStates[server.id]?.isRelayed == true))
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -3225,6 +3299,12 @@ struct OpenchamberSettings: View {
     private func tip(for server: ChamberServer) -> String {
         let address = droplet.serverStates[server.id]?.route
             ?? (server.directURLs.map(\.origin) + (server.relay == nil ? [] : ["OpenChamber's relay"])).joined(separator: ", ")
+        if let machine = droplet.machineStatus(server.id) {
+            // The hub's word on the machine, and its own error when it has one.
+            let mark = droplet.serverStates[server.id]?.mark
+            let seen = mark?.lastSeen.map { "Last " + MachineStatus.seen($0, now: Date()) + "." }
+            return [address, machine.sentence(machine: server.label), mark?.error, seen].compactMap { $0 }.joined(separator: "\n")
+        }
         if case let .failed(message) = droplet.serverStates[server.id]?.connection {
             return "\(address)\n\(message)"
         }
