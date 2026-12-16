@@ -473,7 +473,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 guard servers.count > 1 || !server.isLocal else { return quota }
                 return ProviderQuota(
                     id: "\(server.id).\(quota.id)", provider: quota.provider, name: quota.name,
-                    plan: quota.plan, server: server.label, windows: quota.windows
+                    plan: quota.plan, server: server.label, serverID: server.id, windows: quota.windows
                 )
             }
         }
@@ -754,7 +754,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// is not on the page is asked after by id: a page can leave out a lead
     /// that still asks. This Mac's list says how its hub sees each machine.
     private func listSessions(_ client: OpenChamberClient, serverID: String) async throws -> [SessionInfo] {
+        let readsMachines = serverID == ChamberServer.localID && servers.contains { places.viaHub($0.id) }
+        async let details: [MachineMark]? = readsMachines ? (try? await client.machines()) : nil
         let (sessions, marks) = try await client.recentSessions()
+        let machines = await details
         try ensureCurrent(client, serverID)
         let asking = serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? []
         for id in Set(asking).subtracting(sessions.map(\.id)) {
@@ -768,7 +771,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         apply(.sessionsListed(sessions), from: serverID)
         if serverID == ChamberServer.localID {
             for machine in servers where places.viaHub(machine.id) {
-                let mark = marks.first { $0.nodeID == machine.nodeID }
+                let mark = marks.first { $0.nodeID == machine.nodeID }?.adding(machines?.first { $0.nodeID == machine.nodeID })
                 serverStates[machine.id]?.mark = mark
                 serverStates[machine.id]?.route = mark?.routeDescription
                 setConnection(mark?.connection ?? .offline, for: machine.id, fromHub: true)
@@ -1085,6 +1088,25 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     func serverLabel(forSession id: String) -> String? {
         guard servers.count > 1, let serverID = places.runner(of: id) else { return nil }
         return servers.first { $0.id == serverID }?.label
+    }
+
+    /// How This Mac's hub sees a server that is one of its machines; nil for any other server.
+    func machineStatus(_ serverID: String) -> MachineStatus? {
+        guard places.viaHub(serverID) else { return nil }
+        return MachineStatus(mark: serverStates[serverID]?.mark, hubIsLive: serverStates[ChamberServer.localID]?.connection == .live)
+    }
+
+    /// Where a session runs, for its detail and VoiceOver; nil with one server.
+    func origin(ofSession id: String) -> SessionOrigin? {
+        let statuses = servers.reduce(into: [String: MachineStatus]()) { statuses, server in statuses[server.id] = machineStatus(server.id) }
+        return places.origin(of: id, statuses: statuses)
+    }
+
+    /// A word for a session at work or asking something on a machine the hub
+    /// cannot vouch for; nothing for one at rest.
+    func staleNote(forSession id: String) -> String? {
+        let active = state.activity[id]?.isBusy == true || state.waitingSessionIDs.contains(id)
+        return active ? origin(ofSession: id)?.staleNote(isActive: true) : nil
     }
 
     /// The server a folder is on, for a draft: a machine's for one of the hub's `/nodes/` folders.

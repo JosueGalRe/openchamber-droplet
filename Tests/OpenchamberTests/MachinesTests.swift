@@ -50,6 +50,108 @@ import Testing
     #expect(OpenChamberClient.sessionList(from: nil).sessions.isEmpty)
 }
 
+@Test func theHubsListOfMachinesAddsWhenEachWasLastSeenAndWhyNot() throws {
+    // As GET /api/session's `nodes` and GET /api/openchamber/nodes give SV5 on 2.10.2.
+    let listed = try #require(MachineMark([
+        "id": "f3b16232c208", "name": "SV5BHFC63", "state": "partial", "reach": "unreachable", "route": NSNull(),
+        "slots": ["total": 3, "busy": 1, "free": 2],
+    ]))
+    #expect(listed.slots == MachineMark.Slots(total: 3, free: 2))
+    #expect(listed.lastSeen == nil)
+    let details = try #require(MachineMark([
+        "id": "f3b16232c208", "name": "SV5BHFC63", "reach": "unreachable", "lastSeenAt": "2026-12-16T16:35:07.862Z",
+        "error": "connect ECONNREFUSED 192.168.1.30:4097", "slots": NSNull(),
+    ]))
+    #expect(details.slots == nil)
+    #expect(abs((details.lastSeen?.timeIntervalSince1970 ?? 0) - 1_797_438_907.862) < 0.001)
+    #expect(MachineMark(["id": "f3b16232c208", "lastSeenAt": "2026-12-16T16:35:07Z"])?.lastSeen == Date(timeIntervalSince1970: 1_797_438_907))
+    #expect(MachineMark(["id": "f3b16232c208", "error": ""])?.error == nil)
+
+    let mark = listed.adding(details)
+    #expect(mark.lastSeen == details.lastSeen)
+    #expect(mark.error == "connect ECONNREFUSED 192.168.1.30:4097")
+    #expect(mark.list == "partial")
+    #expect(mark.slots == listed.slots)
+    // A list of machines that did not answer leaves the session list's word as it is.
+    #expect(listed.adding(nil) == listed)
+}
+
+@Test func aMachinesStatusIsTheHubsWordNeverTheSockets() throws {
+    func status(_ record: [String: Any], hubIsLive: Bool = true) -> MachineStatus {
+        MachineStatus(mark: MachineMark((["id": "f3b16232c208"] as [String: Any]).merging(record) { $1 }), hubIsLive: hubIsLive)
+    }
+    let seen = Date(timeIntervalSince1970: 1_797_438_907)
+    var unreachable = try #require(MachineMark(["id": "f3b16232c208", "reach": "unreachable"]))
+    unreachable.lastSeen = seen
+
+    #expect(status(["reach": "online", "state": "partial", "slots": ["total": 3, "busy": 1, "free": 2]]) == .online(.init(total: 3, free: 2)))
+    #expect(status(["reach": "online", "state": "complete"]) == .online(nil))
+    #expect(status(["reach": "online", "state": "stale"]) == .staleList)
+    #expect(status(["reach": "checking"]) == .checking)
+    #expect(MachineStatus(mark: nil, hubIsLive: true) == .checking)
+    #expect(MachineStatus(mark: unreachable, hubIsLive: true) == .unreachable(lastSeen: seen))
+    #expect(status(["reach": "refused"]) == .refused)
+    #expect(status(["reach": "needs_update"]) == .needsUpdate)
+    // While This Mac's hub is down, its last word on a machine says nothing.
+    #expect(status(["reach": "online"], hubIsLive: false) == .hubDown)
+
+    let unheard = [MachineStatus.unreachable(lastSeen: nil), .refused, .needsUpdate].map(\.isUnheard)
+    let heard = [MachineStatus.hubDown, .checking, .online(nil), .staleList].map(\.isUnheard)
+    #expect(unheard == [true, true, true])
+    #expect(heard == [false, false, false, false])
+    #expect(MachineStatus.staleList.isOutOfDate)
+    #expect(!MachineStatus.online(nil).isOutOfDate && !MachineStatus.hubDown.isOutOfDate)
+}
+
+@Test func aMachinesStatusReadsAsAFewWordsBesideItsName() {
+    let now = Date(timeIntervalSince1970: 1_797_438_907)
+    #expect(MachineStatus.online(.init(total: 3, free: 2)).summary(now: now) == "2 free")
+    #expect(MachineStatus.online(.init(total: 3, free: 0)).summary(now: now) == "All 3 busy")
+    #expect(MachineStatus.online(nil).summary(now: now) == "Online")
+    #expect(MachineStatus.unreachable(lastSeen: now.addingTimeInterval(-7_400)).summary(now: now) == "Not reachable · seen 2h ago")
+    #expect(MachineStatus.unreachable(lastSeen: now.addingTimeInterval(-7_400)).summary(now: nil) == "Not reachable")
+    #expect(MachineStatus.unreachable(lastSeen: nil).summary(now: now) == "Not reachable")
+    #expect(MachineStatus.refused.summary(now: now) == "Access refused")
+    #expect(MachineStatus.needsUpdate.summary(now: now) == "Needs an update")
+    #expect(MachineStatus.staleList.summary(now: now) == "List out of date")
+    // A narrow row keeps the state in a word, so offline and refused still differ.
+    #expect([MachineStatus.unreachable(lastSeen: nil), .refused, .needsUpdate, .staleList, .online(.init(total: 3, free: 2))].map(\.word)
+        == ["Offline", "Refused", "Needs update", "Out of date", "2 free"])
+    #expect(MachineStatus.seen(now.addingTimeInterval(-20), now: now) == "seen just now")
+    #expect(MachineStatus.seen(now.addingTimeInterval(-300), now: now) == "seen 5m ago")
+    #expect(MachineStatus.seen(now.addingTimeInterval(-3 * 86_400), now: now) == "seen 3d ago")
+    #expect(MachineStatus.unreachable(lastSeen: nil).sentence(machine: "SV5BHFC63")
+        == "SV5BHFC63 isn't answering. Its sessions show as they were last seen.")
+    #expect(MachineStatus.online(.init(total: 3, free: 2)).sentence(machine: "SV5BHFC63") == "2 of 3 agent slots on SV5BHFC63 are free.")
+
+    #expect(MachineMark(["id": "f3b16232c208", "route": "ssh"])?.routeDescription == "Over SSH, via This Mac")
+    #expect(MachineMark(["id": "f3b16232c208", "route": "direct"])?.routeDescription == "Directly, via This Mac")
+}
+
+@Test func aSessionSaysWhichMachineRunsItAndOnlyActiveWorkHearsItMayBeBehind() {
+    let world = Places()
+    let places = world.places()
+    let statuses: [String: MachineStatus] = [Places.sv5.id: .unreachable(lastSeen: nil)]
+
+    let there = places.origin(of: "w1", statuses: statuses)
+    #expect(there == SessionOrigin(machine: "SV5BHFC63", status: .unreachable(lastSeen: nil)))
+    #expect(there?.spoken == "On SV5BHFC63")
+    #expect(there?.staleNote(isActive: true) == "SV5BHFC63 isn't answering. Its sessions show as they were last seen.")
+    #expect(there?.staleNote(isActive: false) == nil)
+    #expect(places.origin(of: "w1", statuses: [Places.sv5.id: .online(nil)])?.staleNote(isActive: true) == nil)
+    #expect(places.origin(of: "w1", statuses: [Places.sv5.id: .staleList])?.staleNote(isActive: true) == "SV5BHFC63's session list may be out of date.")
+
+    // This Mac's own and another host's sessions have no hub word on them.
+    #expect(places.origin(of: "s1", statuses: statuses) == SessionOrigin(machine: "This Mac", status: nil))
+    #expect(places.origin(of: "r1", statuses: statuses) == SessionOrigin(machine: "devbox", status: nil))
+    #expect(places.origin(of: "s1", statuses: statuses)?.staleNote(isActive: true) == nil)
+    // Nobody to tell apart, or no list naming it yet: nothing.
+    #expect(places.origin(of: "x1", statuses: statuses) == nil)
+    var alone = Places()
+    alone.hub.apply(.executionStarted(sessionID: "s1", at: Date()))
+    #expect(alone.places([Places.mac]).origin(of: "s1", statuses: [:]) == nil)
+}
+
 @Test func thisMacsHubKeepsItsMachinesEventsAndAsksForAResyncWhenOneComesOrGoes() {
     let machineEvent = #"{"type":"event","eventId":"7","directory":"/nodes/f3b16232c208/home/me","payload":{"type":"session.execution.started","data":{"sessionID":"w1"}}}"#
     // Another server's hub: its machines have feeds of their own.

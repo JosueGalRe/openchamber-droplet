@@ -447,6 +447,8 @@ struct ProviderQuota: Equatable, Sendable, Identifiable {
     let plan: String?
     /// The machine label; omitted for a lone local server.
     var server: String? = nil
+    /// The id of the server it was read from, with `server`.
+    var serverID: String? = nil
     /// Account-wide windows first, shortest first, then each model's.
     let windows: [QuotaWindow]
 
@@ -569,6 +571,13 @@ actor OpenChamberClient {
         let body = body as? [String: Any]
         return ((body?["data"] as? [[String: Any]] ?? []).compactMap(ActivityWire.session(from:)),
                 (body?["nodes"] as? [[String: Any]] ?? []).compactMap(MachineMark.init))
+    }
+
+    /// This Mac's hub's machines as its Settings list them: when each was last
+    /// seen and why it last could not be reached, which the session list leaves out.
+    func machines() async throws -> [MachineMark] {
+        let body = try await json("GET", "api/openchamber/nodes") as? [String: Any]
+        return (body?["nodes"] as? [[String: Any]] ?? []).compactMap(MachineMark.init)
     }
 
     func session(id: String) async throws -> SessionInfo? {
