@@ -17,6 +17,7 @@
 - Kept a card's buttons answering their request after the droplet read what waits again. Dropped files only on sessions known to run on this Mac, and turned auto-approval on only in a session's known folder.
 - Turned auto-approval back off through the machine itself when This Mac's hub is down at the end of the quarter hour.
 - Read what a server lists and waits on once its stream is open, one read at a time, so nothing said in between is lost and an older read no longer brings back a request already answered.
+- Kept a lead's questions when the session list leaves the lead out, until the server says it is gone.
 
 ## [1.2.0] - 2026-12-11
 

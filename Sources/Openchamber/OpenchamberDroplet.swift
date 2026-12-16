@@ -750,15 +750,20 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// Takes in the server's recent sessions. A lead that left them while the
-    /// feed was down asks nothing any more. This Mac's list says how its hub
-    /// sees each machine.
+    /// Takes in the server's recent sessions. A lead that asked something and
+    /// is not on the page is asked after by id: a page can leave out a lead
+    /// that still asks. This Mac's list says how its hub sees each machine.
     private func listSessions(_ client: OpenChamberClient, serverID: String) async throws -> [SessionInfo] {
         let (sessions, marks) = try await client.recentSessions()
         try ensureCurrent(client, serverID)
         let asking = serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? []
         for id in Set(asking).subtracting(sessions.map(\.id)) {
-            apply(.sessionChanged(SessionChange(sessionID: id, isArchived: true)), from: serverID)
+            Task { [weak self] in
+                let result: Result<SessionInfo?, Error>
+                do { result = .success(try await client.session(id: id)) } catch { result = .failure(error) }
+                guard let self, clients[serverID] === client, let event = Self.leadCheck(result, id: id) else { return }
+                apply(event, from: serverID)
+            }
         }
         apply(.sessionsListed(sessions), from: serverID)
         if serverID == ChamberServer.localID {
@@ -780,6 +785,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             }
         }
         return sessions
+    }
+
+    /// What the server's word on a lead missing from its page means: gone
+    /// only when it has no such session; still asking when it cannot say.
+    nonisolated static func leadCheck(_ result: Result<SessionInfo?, Error>, id: String) -> ActivityEvent? {
+        switch result {
+        case let .success(info): info.map { .sessionsListed([$0]) }
+        case .failure(OpenChamberError.http(404)): .sessionChanged(SessionChange(sessionID: id, isArchived: true))
+        case .failure: nil
+        }
     }
 
     /// A machine of this Mac's hub is as live as the hub says: its own
