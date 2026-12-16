@@ -348,6 +348,34 @@ private var relay: [String: Any] { [
     #expect(DesktopServers.listeningPorts(lsofOutput: "") == [])
 }
 
+/// Desktop 2.10 serves from a child process and runs extensions under it.
+@Test func desktopsPortIncludesAChildsButNotAGrandchilds() async throws {
+    let listen = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()"
+    let grandchild = "\(listen); print(s.getsockname()[1], flush=True); import time; time.sleep(30)"
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    child.arguments = ["-I", "-c", """
+    \(listen)
+    import subprocess, sys, time
+    g = subprocess.Popen([sys.executable, '-I', '-c', \(String(reflecting: grandchild))], stdout=subprocess.PIPE)
+    print(s.getsockname()[1], g.stdout.readline().decode().strip(), flush=True)
+    time.sleep(30)
+    """]
+    let pipe = Pipe()
+    child.standardOutput = pipe
+    try child.run()
+    // Process makes the child its group's leader, so this reaches the grandchild too.
+    defer { kill(-child.processIdentifier, SIGTERM) }
+    let ports = String(decoding: pipe.fileHandleForReading.availableData, as: UTF8.self)
+        .split(separator: " ").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    try #require(ports.count == 2)
+
+    #expect(DesktopServers.childPIDs(of: getpid()).contains(child.processIdentifier))
+    let found = await DesktopServers.listeningPorts(of: getpid())
+    #expect(found.contains(ports[0]))
+    #expect(!found.contains(ports[1]))
+}
+
 @Test func aLinkedPullIsReadFromItsGitHubURL() {
     #expect(PullRef(url: "https://github.com/JosueGalRe/openchamber-droplet/pull/12") == PullRef(owner: "JosueGalRe", repo: "openchamber-droplet", number: 12))
     #expect(PullRef(url: "https://github.com/JosueGalRe/openchamber-droplet/issues/12") == nil)

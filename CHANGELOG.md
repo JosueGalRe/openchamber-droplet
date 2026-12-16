@@ -11,6 +11,7 @@
 - Added 30-minute Focus, kept decisions visible and hid questions, dictation, drafts and patches while presenting.
 - Labeled usage by machine and made every account reachable by scrolling.
 - Opened a machine's sessions in Desktop's main window, which lists them, instead of a window of their own.
+- Found this Mac's server when Desktop's settings name an old port and Desktop 2.10 serves from a child process, so This Mac no longer disappears.
 
 ## [1.2.0] - 2026-12-11
 

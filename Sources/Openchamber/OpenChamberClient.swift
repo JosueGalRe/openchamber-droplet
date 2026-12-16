@@ -195,10 +195,12 @@ enum DesktopServers {
         )
     }
 
-    /// The TCP ports a process listens on, from `lsof`. Desktop writes its
-    /// server's port to the settings file only when it starts, so the file can
-    /// name a port nobody serves: a development build shares the file, writes
-    /// its own port and quits, and the running Desktop never writes again.
+    /// The TCP ports a process and its children listen on, from `lsof`. Desktop
+    /// writes its server's port to the settings file only when it starts, so the
+    /// file can name a port nobody serves: a development build shares the file,
+    /// writes its own port and quits, and the running Desktop never writes again.
+    /// Desktop 2.10 serves from a child, "OpenChamber Server"; older ones from
+    /// the app itself. Grandchildren (extensions, OpenCode) are left out.
     ///
     /// Runs on a queue of its own, off Swift's cooperative threads, and kills
     /// lsof's process group after five seconds, so a stuck lsof never holds a
@@ -214,7 +216,8 @@ enum DesktopServers {
     private static func runLsof(_ pid: Int32) -> [Int] {
         let lsof = Process()
         lsof.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        lsof.arguments = ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"]
+        let pids = ([pid] + childPIDs(of: pid)).map(String.init).joined(separator: ",")
+        lsof.arguments = ["-nP", "-a", "-p", pids, "-iTCP", "-sTCP:LISTEN", "-Fn"]
         let pipe = Pipe()
         lsof.standardOutput = pipe
         lsof.standardError = FileHandle.nullDevice
@@ -229,6 +232,14 @@ enum DesktopServers {
         exited.wait()
         deadline.cancel()
         return listeningPorts(lsofOutput: String(decoding: output, as: UTF8.self))
+    }
+
+    /// A process's direct children, from the kernel: `pgrep -P` leaves out
+    /// Desktop 2.10's server.
+    static func childPIDs(of pid: Int32) -> [Int32] {
+        var buffer = [pid_t](repeating: 0, count: 256)
+        let count = proc_listchildpids(pid, &buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
+        return Array(buffer.prefix(Int(max(0, min(count, Int32(buffer.count))))))
     }
 
     /// `n*:57123`, `n127.0.0.1:62510`, `n[::1]:8080`: lsof's `-Fn` name lines.
