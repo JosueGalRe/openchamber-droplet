@@ -1583,11 +1583,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private func stuckHUDID(_ id: String) -> String { "openchamber.stuck.\(id)" }
 
     /// What looks stuck now, and a card for each new one. A session waiting
-    /// on you, retrying or compacting is not stuck.
+    /// on you, retrying or compacting is not stuck, and neither is one on a
+    /// machine the hub cannot hear: its silence is the connection's.
     private func updateStuck(now: Date) {
         let blocked = Set(state.blockedSessionIDs)
         var next: [String: StuckReason] = [:]
         for id in state.busySessionIDs where !blocked.contains(id) {
+            if origin(ofSession: id)?.status?.isUnheard == true {
+                // Its clocks start again once the hub hears it, not from before the cut.
+                lastHeard[id] = now
+                lastProgress[id] = now
+                continue
+            }
             guard let activity = state.activity[id], activity.retry == nil, !activity.compacting else { continue }
             let since = activity.busySince ?? now
             let quiet = now.timeIntervalSince(lastHeard[id] ?? since)
