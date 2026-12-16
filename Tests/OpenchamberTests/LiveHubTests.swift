@@ -4,7 +4,7 @@ import Testing
 
 /// Talks to this Mac's running OpenChamber Desktop, the hub, and through it to
 /// its first machine. Creates one throwaway session there on a free model,
-/// prompts it once and archives it. Off unless asked for:
+/// prompts it once, stops that turn while it runs and archives it. Off unless asked for:
 ///
 ///     OPENCHAMBER_LIVE_HUB=1 OPENCHAMBER_HUB_TOKEN=<client token> swift test --filter liveHub
 ///
@@ -71,7 +71,8 @@ func liveHubBringsAMachinesSessionOnceAndRoutesActionsToIt() async throws {
         #expect(try await hub.autoAcceptMode(sessionID: id, directory: nil) == nil)
         try await hub.setAutoAccept(sessionID: id, mode: "ask", directory: folder)
 
-        // A prompt through the hub, and its turn heard on the hub's stream.
+        // A prompt through the hub, its turn heard running on the hub's
+        // stream, and stopped through the hub while it runs.
         let heard = Heard()
         let listener = Task {
             for try await frame in try await hub.events(after: nil) {
@@ -80,21 +81,24 @@ func liveHubBringsAMachinesSessionOnceAndRoutesActionsToIt() async throws {
                 case let .event(event?, _) where event.sessionID == id: await heard.add(event)
                 default: break
                 }
-                if await heard.ended { return }
+                if await heard.end != nil { return }
             }
         }
         try await heard.waitUntilReady()
-        try await hub.prompt(sessionID: id, text: "Reply with the single word OK. Do not use any tools.", queue: false, directory: folder)
-        let ended = await heard.waitUntilEnded(seconds: 150)
-        listener.cancel()
-        let events = await heard.events
-        print("heard on the hub's stream: \(events.map(Heard.name))")
-        #expect(events.contains { if case .statusChanged(_, true, _) = $0 { true } else if case .executionStarted = $0 { true } else { false } })
-        #expect(ended)
+        try await hub.prompt(sessionID: id, text: "Write every number from 1 to 3000, one per line, and nothing else. Do not use any tools.",
+                             queue: false, directory: folder)
+        let running = await heard.waitUntilBusy(seconds: 60)
+        #expect(running, "the turn was never heard running")
+        guard running else { throw OpenChamberError.silent }
         try await hub.interrupt(sessionID: id, directory: folder)
+        let end = await heard.waitUntilEnded(seconds: 60)
+        listener.cancel()
+        print("heard on the hub's stream: \(await heard.events.map(Heard.name))")
+        #expect(end == .interrupted)
         let seed = try await hub.seed()
-        if case let .seeded(busy, permissions, _, _, _) = seed {
-            print("seed → \(busy.count) busy, \(permissions.count) permissions")
+        if case let .seeded(busy, permissions, _, _, complete) = seed {
+            print("seed → \(busy.count) busy, \(permissions.count) permissions, complete \(complete)")
+            #expect(busy[id] == nil)
         }
 
         // The machine's own connection: pages and workflows only.
@@ -125,12 +129,17 @@ private actor Heard {
     func ready() { isReady = true }
     func add(_ event: ActivityEvent) { events.append(event) }
 
-    var ended: Bool {
+    var busy: Bool {
         events.contains {
-            if case .executionEnded = $0 { return true }
-            if case .statusChanged(_, false, _) = $0 { return true }
+            if case .executionStarted = $0 { return true }
+            if case .statusChanged(_, true, _) = $0 { return true }
             return false
         }
+    }
+
+    /// How the turn ended, from its own end event; an idle status says nothing of how.
+    var end: ExecutionOutcome? {
+        events.lazy.compactMap { if case let .executionEnded(_, outcome, _, _) = $0 { outcome } else { nil } }.first
     }
 
     func waitUntilReady() async throws {
@@ -138,9 +147,14 @@ private actor Heard {
         guard isReady else { throw OpenChamberError.silent }
     }
 
-    func waitUntilEnded(seconds: Int) async -> Bool {
-        for _ in 0..<(seconds * 4) where !ended { try? await Task.sleep(for: .milliseconds(250)) }
-        return ended
+    func waitUntilBusy(seconds: Int) async -> Bool {
+        for _ in 0..<(seconds * 4) where !busy && end == nil { try? await Task.sleep(for: .milliseconds(250)) }
+        return busy && end == nil
+    }
+
+    func waitUntilEnded(seconds: Int) async -> ExecutionOutcome? {
+        for _ in 0..<(seconds * 4) where end == nil { try? await Task.sleep(for: .milliseconds(250)) }
+        return end
     }
 
     nonisolated static func name(_ event: ActivityEvent) -> String {
