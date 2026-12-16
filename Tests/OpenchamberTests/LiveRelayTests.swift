@@ -33,7 +33,7 @@ func liveRelayReachesARemoteServer() async throws {
         Issue.record("the seed was not a seed")
         return
     }
-    let sessions = try await client.recentSessions(limit: 5)
+    let sessions = try await client.recentSessions().sessions
     print("relay → \(server.label): \(busy.count) busy, \(permissions.count) permissions, \(forms.count) forms, \(sessions.count) recent sessions")
     #expect(!sessions.isEmpty)
 

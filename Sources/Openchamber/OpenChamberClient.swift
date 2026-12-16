@@ -42,11 +42,16 @@ struct ChamberServer: Equatable, Sendable, Identifiable {
     var token: String
     /// Headers OpenChamber Desktop sends to this host, for example an access proxy's.
     let headers: [String: String]
-    /// A machine of this Mac's hub (OpenChamber 2.9's Machines): Desktop's own
-    /// server lists its sessions, so its main window can open them.
-    var isMachine = false
+    /// The record's id in Desktop's `nodes.json` when this is a machine of this
+    /// Mac's hub (OpenChamber 2.9's Machines): Desktop's own server lists its
+    /// sessions under `/nodes/<id>/…`, so its main window can open them.
+    var nodeID: String? = nil
 
     var isLocal: Bool { id == Self.localID }
+    var isMachine: Bool { nodeID != nil }
+    /// A way in of the droplet's own: this Mac, or a window's address or relay
+    /// with its token. A machine without one shows only what the hub brings.
+    var canConnect: Bool { isLocal || !token.isEmpty && (!directURLs.isEmpty || relay != nil) }
 }
 
 /// How one connection reaches its server.
@@ -272,25 +277,26 @@ enum DesktopServers {
         }
 
         for host in hosts(machines: machines, credentials: credentials) ?? root["desktopHosts"] as? [[String: Any]] ?? [] {
-            guard let id = host["id"] as? String,
-                  let token = host["clientToken"] as? String, !token.isEmpty else { continue }
+            guard let id = host["id"] as? String else { continue }
+            let token = host["clientToken"] as? String ?? ""
             var direct: [URL] = []
             for address in [host["apiUrl"], host["url"]].compactMap({ $0 as? String }) {
                 guard let url = URL(string: address), url.scheme == "http" || url.scheme == "https",
                       !direct.contains(url) else { continue }
                 direct.append(url)
             }
-            let relay = (host["relay"] as? [String: Any]).flatMap(RelayConfig.init)
-            guard !direct.isEmpty || relay != nil else { continue }
-            servers.append(ChamberServer(
+            let server = ChamberServer(
                 id: id,
                 label: host["label"] as? String ?? direct.first?.host() ?? id,
                 directURLs: direct,
-                relay: relay,
+                relay: (host["relay"] as? [String: Any]).flatMap(RelayConfig.init),
                 token: token,
                 headers: host["requestHeaders"] as? [String: String] ?? [:],
-                isMachine: host["isMachine"] as? Bool ?? false
-            ))
+                nodeID: host["nodeID"] as? String
+            )
+            // A machine shows without a way in of its own while this Mac's hub brings its sessions.
+            guard server.canConnect || server.isMachine && servers.contains(where: \.isLocal) else { continue }
+            servers.append(server)
         }
         return servers
     }
@@ -307,17 +313,19 @@ enum DesktopServers {
         guard let nodes = object(machines)?["nodes"] as? [[String: Any]] else { return nil }
         let secrets = object(credentials) ?? [:]
         return nodes.compactMap { node in
-            // One way in per machine, or it would be two servers with the same
-            // sessions; an SSH one answers only while Desktop holds its tunnel.
-            let windows = node["windows"] as? [[String: Any]] ?? []
-            guard let nodeID = node["id"] as? String,
-                  var host = windows.first(where: { $0["ssh"] == nil }) ?? windows.first,
-                  let hostID = host["hostId"] as? String else { return nil }
-            host["id"] = hostID
-            host["label"] = node["name"]
+            guard let nodeID = node["id"] as? String else { return nil }
             // The hub half: the hub merges the sessions of these records only (registry.list()).
-            host["isMachine"] = [node["clientId"], node["serverId"]].allSatisfy { !(($0 as? String) ?? "").isEmpty }
-            let mine = ((secrets[nodeID] as? [String: Any])?["windows"] as? [String: Any])?[hostID] as? [String: Any]
+            let isMachine = [node["clientId"], node["serverId"]].allSatisfy { !(($0 as? String) ?? "").isEmpty }
+            // One way in per machine; an SSH one answers only while Desktop holds its tunnel.
+            let windows = node["windows"] as? [[String: Any]] ?? []
+            var host = windows.first(where: { $0["ssh"] == nil }) ?? windows.first ?? [:]
+            let hostID = host["hostId"] as? String
+            // A machine with no window keeps its record's id: links to it name This Mac anyway.
+            guard let id = hostID ?? (isMachine ? nodeID : nil) else { return nil }
+            host["id"] = id
+            host["label"] = node["name"]
+            if isMachine { host["nodeID"] = nodeID }
+            let mine = hostID.flatMap { ((secrets[nodeID] as? [String: Any])?["windows"] as? [String: Any])?[$0] as? [String: Any] }
             return host.merging(mine ?? [:]) { _, secret in secret }
         }
     }
@@ -475,6 +483,9 @@ enum EventFrame: Sendable {
     /// gone, so anything missed has to come from a fresh seed.
     case ready(replayReset: Bool)
     case event(ActivityEvent?, eventID: String?)
+    /// This Mac's hub joined, lost or re-read a machine's stream, or settled
+    /// what its sessions wait on: statuses and lists have to be read again.
+    case resync(eventID: String?)
 }
 
 actor OpenChamberClient {
@@ -533,27 +544,36 @@ actor OpenChamberClient {
     // MARK: Activity
 
     /// Leaves out what a server that is a hub (OpenChamber 2.9's Machines)
-    /// merges in from its machines, which have feeds of their own here.
-    private static let ownOnly = URLQueryItem(name: "origin", value: "own")
+    /// merges in from its machines. This Mac's hub keeps them: it is the one
+    /// feed of its machines' sessions here.
+    private var scope: [URLQueryItem] { server.isLocal ? [] : [URLQueryItem(name: "origin", value: "own")] }
 
     /// A hub shows a machine's folders as `/nodes/<machine>/<path>`.
     private static func isOnMachine(_ directory: String) -> Bool { directory.hasPrefix("/nodes/") }
 
     func seed() async throws -> ActivityEvent {
-        guard let body = try await json("GET", "api/sessions/status", query: [Self.ownOnly]) as? [String: Any] else { throw OpenChamberError.invalidResponse }
+        guard let body = try await json("GET", "api/sessions/status", query: scope) as? [String: Any] else { throw OpenChamberError.invalidResponse }
         return ActivityWire.seed(from: body, now: Date())
     }
 
-    /// The most recent sessions across every project, for titles and parents.
-    func recentSessions(limit: Int = 100) async throws -> [SessionInfo] {
-        let body = try await json("GET", "api/session", query: [URLQueryItem(name: "limit", value: String(limit)), Self.ownOnly]) as? [String: Any]
-        return (body?["data"] as? [[String: Any]] ?? []).compactMap(ActivityWire.session(from:))
+    /// The most recent sessions across every project, for titles and parents,
+    /// and the machines of this Mac's hub as it sees them. The hub gives its
+    /// machines at most half a page, so it is asked for two.
+    func recentSessions() async throws -> (sessions: [SessionInfo], machines: [MachineMark]) {
+        let limit = URLQueryItem(name: "limit", value: server.isLocal ? "200" : "100")
+        return Self.sessionList(from: try await json("GET", "api/session", query: [limit] + scope))
+    }
+
+    static func sessionList(from body: Any?) -> (sessions: [SessionInfo], machines: [MachineMark]) {
+        let body = body as? [String: Any]
+        return ((body?["data"] as? [[String: Any]] ?? []).compactMap(ActivityWire.session(from:)),
+                (body?["nodes"] as? [[String: Any]] ?? []).compactMap(MachineMark.init))
     }
 
     func session(id: String) async throws -> SessionInfo? {
         let body = try await json("GET", "api/session/\(id.urlPathEncoded)") as? [String: Any]
         guard let info = (body?["data"] as? [String: Any]).flatMap(ActivityWire.session(from:)) else { return nil }
-        return Self.isOnMachine(info.directory) ? nil : info
+        return !server.isLocal && Self.isOnMachine(info.directory) ? nil : info
     }
 
     /// The catalog's models (`Opus 5.5` and its window), keyed `provider/model`
@@ -620,9 +640,10 @@ actor OpenChamberClient {
         return turn
     }
 
-    /// Project names by id, which name OpenCode's worktrees.
-    func projects() async throws -> [String: String] {
-        let body = try await json("GET", "api/project")
+    /// Project names by id, which name OpenCode's worktrees; a machine's
+    /// through this Mac's hub when `directory` is one of its folders.
+    func projects(directory: String? = nil) async throws -> [String: String] {
+        let body = try await json("GET", "api/project", directory: directory)
         return ActivityWire.projectNames(from: body as? [[String: Any]] ?? (body as? [String: Any])?["data"] as? [[String: Any]] ?? [])
     }
 
@@ -661,8 +682,9 @@ actor OpenChamberClient {
     }
 
     /// `approve`, `decline` or `stop` a workflow run; the body is ignored.
-    func workflow(_ runID: String, _ action: String) async throws {
-        _ = try await json("POST", "api/openchamber/workflows/\(runID.urlPathEncoded)/\(action)")
+    /// `directory` sends it through this Mac's hub to the machine that runs it.
+    func workflow(_ runID: String, _ action: String, directory: String? = nil) async throws {
+        _ = try await json("POST", "api/openchamber/workflows/\(runID.urlPathEncoded)/\(action)", directory: directory)
     }
 
     /// A new session in `directory`, on the server's default agent and model.
@@ -684,14 +706,23 @@ actor OpenChamberClient {
 
     /// The permission mode OpenChamber holds for a session: `ask`, `safety` or
     /// `auto`, nil when none was set and it follows its parent or `ask`.
-    func autoAcceptMode(sessionID: String) async throws -> String? {
-        try Self.permissionMode(in: await json("GET", "api/permission-auto-accept"), sessionID: sessionID)
+    func autoAcceptMode(sessionID: String, directory: String?) async throws -> String? {
+        try Self.permissionMode(in: await json("GET", "api/permission-auto-accept", directory: Self.autoAcceptScope(directory).header),
+                                sessionID: sessionID)
     }
 
     func setAutoAccept(sessionID: String, mode: String, directory: String?) async throws {
+        let scope = Self.autoAcceptScope(directory)
         let result = try await json("PUT", "api/permission-auto-accept/sessions/\(sessionID.urlPathEncoded)",
-                                    body: ["mode": mode, "directory": directory ?? ""])
+                                    directory: scope.header, body: ["mode": mode, "directory": scope.body])
         _ = try Self.permissionMode(in: result, sessionID: sessionID, expecting: mode)
+    }
+
+    /// The hub forwards auto-approval by the header alone and leaves the body
+    /// as it is, so a machine's session names its own folder there.
+    static func autoAcceptScope(_ directory: String?) -> (header: String?, body: String) {
+        guard let directory, let machine = MachinePath.split(directory) else { return (nil, directory ?? "") }
+        return (directory, machine.path)
     }
 
     static func permissionMode(in response: Any?, sessionID: String, expecting requested: String? = nil) throws -> String? {
@@ -725,8 +756,9 @@ actor OpenChamberClient {
 
     // MARK: Usage
 
-    func quotaProviderIDs() async throws -> [String] {
-        let body = try await json("GET", "api/quota/providers") as? [String: Any]
+    /// `directory` is `MachinePath.settings` for a machine of this Mac's hub.
+    func quotaProviderIDs(directory: String? = nil) async throws -> [String] {
+        let body = try await json("GET", "api/quota/providers", directory: directory) as? [String: Any]
         return (body?["providers"] as? [Any] ?? []).compactMap { item in
             if let id = item as? String { return id }
             let record = item as? [String: Any]
@@ -734,8 +766,8 @@ actor OpenChamberClient {
         }
     }
 
-    func quota(providerID: String) async throws -> ProviderQuota? {
-        let body = try await json("GET", "api/quota/\(providerID.urlPathEncoded)") as? [String: Any]
+    func quota(providerID: String, directory: String? = nil) async throws -> ProviderQuota? {
+        let body = try await json("GET", "api/quota/\(providerID.urlPathEncoded)", directory: directory) as? [String: Any]
         return body.flatMap { Self.quota(from: $0, providerID: providerID) }
     }
 
@@ -786,7 +818,8 @@ actor OpenChamberClient {
             // The host opens the socket on its own loopback, with its own origin.
             var components = URLComponents()
             components.queryItems = query
-            return Self.frames(from: try await tunnel.webSocket(path: "/api/global/event/ws", query: components.percentEncodedQuery ?? ""))
+            return Self.frames(from: try await tunnel.webSocket(path: "/api/global/event/ws", query: components.percentEncodedQuery ?? ""),
+                               keepsMachines: server.isLocal)
         case let .direct(url):
             baseURL = url
         }
@@ -822,7 +855,7 @@ actor OpenChamberClient {
                 task.cancel(with: .goingAway, reason: nil)
             }
         }
-        return Self.frames(from: texts)
+        return Self.frames(from: texts, keepsMachines: server.isLocal)
     }
 
     /// OpenChamber's own UI stream, `GET /api/openchamber/events` (SSE): the
@@ -893,14 +926,15 @@ actor OpenChamberClient {
     /// errors and `receive()` waits on it forever, so silence this long ends it.
     static let silenceLimit: Duration = .seconds(60)
 
-    static func frames(from texts: AsyncThrowingStream<String, Error>, silenceLimit: Duration = silenceLimit) -> AsyncThrowingStream<EventFrame, Error> {
+    static func frames(from texts: AsyncThrowingStream<String, Error>, silenceLimit: Duration = silenceLimit,
+                       keepsMachines: Bool = false) -> AsyncThrowingStream<EventFrame, Error> {
         AsyncThrowingStream { continuation in
             let lastHeard = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
             let reader = Task {
                 do {
                     for try await text in texts {
                         lastHeard.withLock { $0 = .now }
-                        if let frame = frame(from: text) { continuation.yield(frame) }
+                        if let frame = frame(from: text, keepsMachines: keepsMachines) { continuation.yield(frame) }
                     }
                     continuation.finish()
                 } catch {
@@ -922,14 +956,20 @@ actor OpenChamberClient {
         }
     }
 
-    static func frame(from text: String) -> EventFrame? {
+    /// `keepsMachines`: this Mac's hub, whose machines' events are the droplet's
+    /// only word on them. Any other hub's are left to their own feeds.
+    static func frame(from text: String, keepsMachines: Bool = false) -> EventFrame? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return nil }
         switch object["type"] as? String {
         case "ready":
             return .ready(replayReset: object["replayReset"] as? Bool ?? false)
         case "event":
             let eventID = object["eventId"] as? String
-            let payload = isOnMachine(object["directory"] as? String ?? "") ? nil : object["payload"] as? [String: Any]
+            let type = (object["payload"] as? [String: Any])?["type"] as? String
+            if keepsMachines, type == "openchamber:node-stream" || type == "openchamber:session-statuses-ready" {
+                return .resync(eventID: eventID)
+            }
+            let payload = !keepsMachines && isOnMachine(object["directory"] as? String ?? "") ? nil : object["payload"] as? [String: Any]
             let event = payload.flatMap { ActivityWire.event(from: $0, now: Date()) }
             guard event != nil || eventID != nil else { return nil }
             return .event(event, eventID: eventID)

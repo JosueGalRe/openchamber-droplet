@@ -351,6 +351,8 @@ enum ActivityEvent: Equatable, Sendable {
     /// OpenChamber's `openchamber:page-waiting` and `openchamber:page-settled`.
     case pageWaiting(PendingForm)
     case pageSettled(sessionID: String, pageID: String)
+    /// A seed's pages alone, from a machine whose sessions This Mac's hub lists.
+    case pagesListed([PendingForm])
     /// OpenChamber's own `openchamber:session-status`, the backstop for a
     /// session whose execution events were missed while disconnected.
     case statusChanged(sessionID: String, busy: Bool, at: Date)
@@ -395,6 +397,8 @@ struct WorkflowRun: Equatable, Sendable {
     var agentsFailed = 0
     var error: String?
     var resultPreview: String?
+    /// The project it was started from, as the server that runs it names it.
+    var directory: String? = nil
 
     var isActive: Bool { state == .awaitingApproval || state == .running }
 }
@@ -415,7 +419,17 @@ extension ActivityEvent {
         case let .formCreated(form), let .pageWaiting(form): return form.sessionID
         case let .sessionChanged(change): return change.sessionID
         case let .limitFailover(failover): return failover.sessionID
-        case .seeded, .sessionsListed, .branchChanged, .workflowChanged, .workflowsListed: return nil
+        case .seeded, .sessionsListed, .pagesListed, .branchChanged, .workflowChanged, .workflowsListed: return nil
+        }
+    }
+
+    /// What This Mac's hub does not bring from its machines (OpenChamber
+    /// 2.10): pages, workflow runs, auto-approval's reasons and failovers ride
+    /// only on a machine's own stream, so they are all the droplet takes from it.
+    var hubLeavesOut: Bool {
+        switch self {
+        case .pageWaiting, .pageSettled, .pagesListed, .workflowChanged, .workflowsListed, .permissionHeld, .limitFailover: true
+        default: false
         }
     }
 }
@@ -554,12 +568,6 @@ struct ActivityState: Equatable, Sendable {
         return result
     }
 
-    /// Drops what this server only overheard of sessions another one lists: a
-    /// hub relays when its machines' turns start and end, and nothing in those
-    /// events says whose they are.
-    mutating func yield(to owner: ActivityState) {
-        for id in unknownSessionIDs where owner.sessions[id] != nil { apply(.sessionDeleted(id)) }
-    }
 
     var runningWorkflows: [WorkflowRun] {
         workflows.values.filter { $0.state == .running }.sorted { $0.name < $1.name }
@@ -796,6 +804,9 @@ struct ActivityState: Equatable, Sendable {
         case let .pageSettled(sessionID, pageID):
             pages.removeAll { $0.id == pageID && $0.sessionID == sessionID }
 
+        case let .pagesListed(list):
+            pages = list
+
         case let .statusChanged(id, busy, at):
             if busy {
                 markBusy(id, since: at)
@@ -821,9 +832,10 @@ struct ActivityState: Equatable, Sendable {
         activity[id, default: SessionActivity()].busySince = min(current, since)
     }
 
-    /// The server's project catalog, which names its OpenCode worktrees.
+    /// A project catalog, which names OpenCode's worktrees: the server's, and
+    /// through This Mac's hub each machine's too.
     mutating func learnProjects(_ names: [String: String]) {
-        projectNames = names
+        projectNames.merge(names) { _, latest in latest }
         for (id, info) in sessions {
             let name = projectName(of: info.directory)
             sessions[id]?.projectName = name
@@ -1089,7 +1101,8 @@ enum ActivityWire {
             agentsDone: agents.filter { $0 == "completed" }.count,
             agentsFailed: agents.filter { $0 == "failed" }.count,
             error: run["error"] as? String,
-            resultPreview: run["resultPreview"] as? String
+            resultPreview: run["resultPreview"] as? String,
+            directory: (run["directory"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 

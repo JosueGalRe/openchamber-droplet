@@ -61,9 +61,8 @@ private var relay: [String: Any] { [
 }
 
 @Test func machinesReplaceTheHostsLeftInTheSettings() throws {
-    let settings = try JSONSerialization.data(withJSONObject: [
-        "desktopHosts": [["id": "stale", "label": "devbox", "url": "http://127.0.0.1:4097", "clientToken": "oc_client_stale"]],
-    ])
+    let stale: [[String: Any]] = [["id": "stale", "label": "devbox", "url": "http://127.0.0.1:4097", "clientToken": "oc_client_stale"]]
+    let settings = try JSONSerialization.data(withJSONObject: ["desktopLocalClientToken": "oc_client_local", "desktopHosts": stale])
     let machines = try JSONSerialization.data(withJSONObject: ["version": 1, "nodes": [
         ["id": "n1", "name": "devbox", "serverId": "server-id", "clientId": "c1", "windows": [
             ["hostId": "ssh-1", "url": "http://127.0.0.1:4097/", "ssh": ["nickname": "devbox"]],
@@ -72,6 +71,8 @@ private var relay: [String: Any] { [
         ["id": "n2", "name": "Never opened in a window"],
         // A window the hub never linked: Desktop's own server does not list its sessions.
         ["id": "n3", "name": "pi", "windows": [["hostId": "h3", "url": "http://10.0.0.3:4097/"]]],
+        // Linked to the hub, never opened in a window: the hub alone brings its sessions.
+        ["id": "n4", "name": "SV5BHFC63", "serverId": "server-4", "clientId": "c4"],
     ]])
     let credentials = try JSONSerialization.data(withJSONObject: [
         "n1": ["token": "oc_client_hub", "windows": ["h1": ["clientToken": "oc_client_window", "requestHeaders": ["X-Proxy": "1"]]]],
@@ -79,32 +80,20 @@ private var relay: [String: Any] { [
     ])
 
     let servers = DesktopServers.parse(settings, machines: machines, credentials: credentials)
-    #expect(servers.map(\.id) == ["h1", "h3"])
-    #expect(servers.map(\.isMachine) == [true, false])
-    #expect(servers.first?.label == "devbox")
-    #expect(servers.first?.token == "oc_client_window")
-    #expect(servers.first?.headers == ["X-Proxy": "1"])
-    #expect(servers.first?.directURLs.map(\.absoluteString) == ["http://192.168.1.30:4097/"])
-    #expect(servers.first?.relay?.serverID == "server-id")
-    #expect(DesktopServers.parse(settings).map(\.id) == ["stale"])
-}
-
-@Test func aHubsMachinesSpeakForTheirOwnSessions() {
-    guard case let .event(relayed, cursor) = OpenChamberClient.frame(from: #"{"type":"event","eventId":"7","directory":"/nodes/f3b1/home/me","payload":{"type":"session.execution.started","data":{"sessionID":"w1"}}}"#) else {
-        Issue.record("expected an event frame")
-        return
-    }
-    #expect(relayed == nil)
-    #expect(cursor == "7")
-
-    // An event that names no folder gets through, so the hub gives way to the server that lists the session.
-    var hub = ActivityState()
-    hub.apply(.executionStarted(sessionID: "w1", at: Date()))
-    hub.apply(.executionStarted(sessionID: "s1", at: Date()))
-    var machine = ActivityState()
-    machine.apply(.sessionChanged(SessionChange(sessionID: "w1", title: "Work", directory: "/home/me")))
-    hub.yield(to: machine)
-    #expect(Array(hub.activity.keys) == ["s1"])
+    #expect(servers.map(\.id) == [ChamberServer.localID, "h1", "h3", "n4"])
+    #expect(servers.map(\.nodeID) == [nil, "n1", nil, "n4"])
+    #expect(servers.map(\.canConnect) == [true, true, true, false])
+    let window = servers[1]
+    #expect(window.label == "devbox")
+    #expect(window.token == "oc_client_window")
+    #expect(window.headers == ["X-Proxy": "1"])
+    #expect(window.directURLs.map(\.absoluteString) == ["http://192.168.1.30:4097/"])
+    #expect(window.relay?.serverID == "server-id")
+    #expect(servers[3].label == "SV5BHFC63")
+    // Without This Mac's server nothing would bring a windowless machine's sessions.
+    let alone = try JSONSerialization.data(withJSONObject: ["desktopHosts": stale])
+    #expect(DesktopServers.parse(alone, machines: machines, credentials: credentials).map(\.id) == ["h1", "h3"])
+    #expect(DesktopServers.parse(alone).map(\.id) == ["stale"])
 }
 
 @Test func unreadableSettingsMeanNoServers() {
@@ -327,7 +316,7 @@ private var relay: [String: Any] { [
     #expect(DesktopLinks.session("ses_1", host: "local") == URL(string: "openchamber://session/ses_1?host=local"))
     #expect(DesktopLinks.session("ses_1", host: nil) == URL(string: "openchamber://session/ses_1"))
     // A machine's session goes to the main window, whose hub lists it; any other host's to that host.
-    let machine = ChamberServer(id: "ea8dd22f", label: "SV5BHFC63", directURLs: [], relay: nil, token: "t", headers: [:], isMachine: true)
+    let machine = ChamberServer(id: "ea8dd22f", label: "SV5BHFC63", directURLs: [], relay: nil, token: "t", headers: [:], nodeID: "f3b16232c208")
     let host = ChamberServer(id: "9bc34f85-c5be", label: "pi", directURLs: [], relay: nil, token: "t", headers: [:])
     let mac = ChamberServer(id: ChamberServer.localID, label: "This Mac", directURLs: [], relay: nil, token: "", headers: [:])
     #expect(DesktopLinks.session("ses_1", on: machine) == URL(string: "openchamber://session/ses_1?host=local"))

@@ -537,7 +537,7 @@ private struct QuickPrompt: View {
         let status = droplet.actions[draft.action]
         let sending = status == .sending
         let queued = draft.sessionID.flatMap { droplet.state.activity[$0] }?.isBusy == true
-        let machine = droplet.servers.first { $0.id == draft.serverID }?.label
+        let machine = droplet.placeLabel(serverID: draft.serverID, directory: draft.directory)
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             WidgetHeader(status: HeaderStatus(symbol: "square.and.pencil", title: draft.isNew ? "New session" : "Reply"),
                          wrap: context.notchWrap) {

@@ -46,6 +46,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         var models: [String: CatalogModel] = [:]
         /// The id of the UI stream open to this server, which PR states are asked for on.
         var uiConnectionID: String?
+        /// How this Mac's hub sees a machine whose sessions it lists.
+        var mark: MachineMark?
+        /// Such a machine's own connection, which brings only what the hub
+        /// leaves out; `connection` is the hub's word on it.
+        var link: Connection?
     }
 
     /// What the agents did today, for the widget when nothing is running.
@@ -159,6 +164,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var clients: [String: OpenChamberClient] = [:]
     private var feeds: [String: Task<Void, Never>] = [:]
     private var usageRefreshes: [String: Task<Void, Never>] = [:]
+    private var resyncs: [String: Task<Void, Never>] = [:]
     private var ticker: AnyCancellable?
     private var serverPoll: AnyCancellable?
     private var sessionLookups: Set<String> = []
@@ -423,7 +429,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         serverStates = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, ServerState()) })
         sessionLookups = []
         publish()
-        for server in servers {
+        // A machine without a way in of its own is the hub's alone.
+        for server in servers where server.canConnect {
             feeds[server.id] = Task { [weak self] in await self?.runFeed(server) }
         }
         host?.log.info("watching \(servers.count) OpenChamber server\(servers.count == 1 ? "" : "s")")
@@ -441,6 +448,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private func stopFeeds() {
         feeds.values.forEach { $0.cancel() }
         usageRefreshes.values.forEach { $0.cancel() }
+        resyncs.values.forEach { $0.cancel() }
+        resyncs = [:]
         textFlush?.cancel()
         textFlush = nil
         pendingText = [:]
@@ -477,9 +486,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// Connects, seeds, streams, and starts over when the stream drops. Waits
     /// on `/health` while every direct address is down, which costs no token,
-    /// and falls back to the relay when the server has one.
+    /// and falls back to the relay when the server has one. A machine of this
+    /// Mac's hub is a side link: the hub lists and streams its sessions, and
+    /// its own connection takes only what the hub leaves out.
     private func runFeed(_ initial: ChamberServer) async {
         var server = initial
+        let isLink = places.viaHub(server.id)
         var backoff: TimeInterval = 2
         var lastEventID: String?
         while !Task.isCancelled {
@@ -502,39 +514,56 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 }
                 let client = OpenChamberClient(server: server, route: route)
                 clients[server.id] = client
-                serverStates[server.id]?.route = route.description
+                if !isLink { serverStates[server.id]?.route = route.description }
                 setConnection(.connecting, for: server.id)
-                apply(try await client.seed(), from: server.id)
-                let sessions = try await listSessions(client, serverID: server.id)
-                // Turns already running have steps and words the stream will not repeat.
-                for (id, activity) in serverStates[server.id]?.activity.activity ?? [:] where activity.isBusy {
-                    lookUpTurn(forSession: id)
-                }
+                let sessions = try await resync(client, serverID: server.id, isLink: isLink)
                 let id = server.id
-                // A run waiting for approval says nothing until it changes.
-                let directories = Array(Set(sessions.map(\.directory).filter { !$0.isEmpty }))
+                // A run waiting for approval says nothing until it changes. The hub
+                // lists This Mac's runs only, and one folder of a machine's beside
+                // them is refused: each machine's own connection asks for its own.
+                let directories = Array(Set(sessions.map(\.directory).filter { !$0.isEmpty && MachinePath.split($0) == nil }))
                 Task { [weak self] in
                     if let runs = try? await client.workflows(directories: directories) { self?.apply(.workflowsListed(runs), from: id) }
                 }
-                // OpenCode reads its catalog through a project; the most recent
-                // session's is one it has open. Without it, sessions show model ids.
-                if let directory = sessions.first?.directory, !directory.isEmpty {
-                    Task { [weak self] in
-                        if let models = try? await client.models(directory: directory) { self?.serverStates[id]?.models = models }
+                if !isLink {
+                    // Turns already running have steps and words the stream will not repeat.
+                    for (id, activity) in serverStates[server.id]?.activity.activity ?? [:] where activity.isBusy {
+                        lookUpTurn(forSession: id)
                     }
-                }
-                Task { [weak self] in
-                    guard let names = try? await client.projects() else { return }
-                    self?.serverStates[id]?.activity.learnProjects(names)
-                    self?.publish()
+                    // OpenCode reads its catalog through a project; the most recent
+                    // session's is one it has open. Without it, sessions show model ids.
+                    if let directory = sessions.first(where: { MachinePath.split($0.directory) == nil })?.directory, !directory.isEmpty {
+                        Task { [weak self] in
+                            if let models = try? await client.models(directory: directory) { self?.serverStates[id]?.models = models }
+                        }
+                    }
+                    Task { [weak self] in
+                        guard let names = try? await client.projects() else { return }
+                        self?.serverStates[id]?.activity.learnProjects(names)
+                        self?.publish()
+                    }
                 }
                 let stream = try await client.events(after: lastEventID)
                 let uiFeed = Task { [weak self] in await self?.runUIFeed(client, serverID: id) }
+                // The hub keeps a machine it reaches only through the relay for five
+                // minutes after a list read; reading it every four keeps it.
+                let renewal = server.isLocal && servers.contains(where: \.isMachine) ? Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(240))
+                        guard let self, !Task.isCancelled, clients[id] === client else { return }
+                        _ = try? await listSessions(client, serverID: id)
+                    }
+                } : nil
                 defer {
                     uiFeed.cancel()
+                    renewal?.cancel()
+                    resyncs[id]?.cancel()
+                    resyncs[id] = nil
                     serverStates[id]?.uiConnectionID = nil
                 }
-                refreshUsage(on: server.id, ifOlderThan: 60)
+                for runner in [server.id] + (server.isLocal ? servers.filter { places.viaHub($0.id) }.map(\.id) : []) {
+                    refreshUsage(on: runner, ifOlderThan: 60)
+                }
                 // shortcut: a feed that fell back to the relay stays on it until
                 // the stream drops; it does not probe for the direct address coming back.
                 for try await frame in stream {
@@ -545,13 +574,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                         backoff = 2
                         wait = 2
                         setConnection(.live, for: server.id)
-                        if replayReset {
-                            apply(try await client.seed(), from: server.id)
-                            _ = try await listSessions(client, serverID: server.id)
-                        }
+                        if replayReset { try await resync(client, serverID: server.id, isLink: isLink) }
                     case let .event(event, eventID):
                         if let eventID { lastEventID = eventID }
-                        if let event { apply(event, from: server.id) }
+                        if let event, !isLink || event.hubLeavesOut { apply(event, from: server.id) }
+                    case let .resync(eventID):
+                        if let eventID { lastEventID = eventID }
+                        scheduleResync(client, serverID: server.id)
                     }
                 }
             } catch OpenChamberError.unauthorized {
@@ -621,17 +650,74 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return .relay(tunnel)
     }
 
+    /// Reads what the server lists and what waits on it. A side link takes
+    /// only its pages, and lists its sessions for the folders its workflow
+    /// runs are asked for by.
+    @discardableResult
+    private func resync(_ client: OpenChamberClient, serverID: String, isLink: Bool) async throws -> [SessionInfo] {
+        let seed = try await client.seed()
+        guard isLink else {
+            apply(seed, from: serverID)
+            let sessions = try await listSessions(client, serverID: serverID)
+            if serverID == ChamberServer.localID { loadMachineCatalogs(client, sessions: sessions) }
+            return sessions
+        }
+        if case let .seeded(_, _, _, pages) = seed { apply(.pagesListed(pages), from: serverID) }
+        return try await client.recentSessions().sessions
+    }
+
+    /// Many of the hub's signals come at once: one read answers them all.
+    private func scheduleResync(_ client: OpenChamberClient, serverID: String) {
+        guard resyncs[serverID] == nil else { return }
+        resyncs[serverID] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled else { return }
+            resyncs[serverID] = nil
+            guard clients[serverID] === client else { return }
+            do { try await resync(client, serverID: serverID, isLink: false) } catch {
+                host?.log.info("\(serverID): resync failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Each machine's model names and project names, read through the hub
+    /// in one of its folders, once it has answered.
+    private func loadMachineCatalogs(_ hub: OpenChamberClient, sessions: [SessionInfo]) {
+        for machine in servers where places.viaHub(machine.id) && serverStates[machine.id]?.models.isEmpty == true {
+            guard let node = machine.nodeID,
+                  let directory = sessions.first(where: { MachinePath.split($0.directory)?.nodeID == node })?.directory else { continue }
+            Task { [weak self] in
+                guard let models = try? await hub.models(directory: directory), !models.isEmpty else { return }
+                self?.serverStates[machine.id]?.models = models
+                guard let names = try? await hub.projects(directory: directory) else { return }
+                self?.serverStates[ChamberServer.localID]?.activity.learnProjects(names)
+                self?.publish()
+            }
+        }
+    }
+
     /// Takes in the server's recent sessions. A lead that left them while the
-    /// feed was down asks nothing any more.
+    /// feed was down asks nothing any more. This Mac's list says how its hub
+    /// sees each machine.
     private func listSessions(_ client: OpenChamberClient, serverID: String) async throws -> [SessionInfo] {
-        let sessions = try await client.recentSessions()
+        let (sessions, marks) = try await client.recentSessions()
         let asking = serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? []
         for id in Set(asking).subtracting(sessions.map(\.id)) {
             apply(.sessionChanged(SessionChange(sessionID: id, isArchived: true)), from: serverID)
         }
         apply(.sessionsListed(sessions), from: serverID)
-        // A pin can outlive the server's first page. Only ask the machine that owns it.
-        if let pin, pin.serverID == serverID, !sessions.contains(where: { $0.id == pin.id }) {
+        if serverID == ChamberServer.localID {
+            for machine in servers where places.viaHub(machine.id) {
+                let mark = marks.first { $0.nodeID == machine.nodeID }
+                serverStates[machine.id]?.mark = mark
+                serverStates[machine.id]?.route = mark?.routeDescription
+                setConnection(mark?.connection ?? .offline, for: machine.id, fromHub: true)
+            }
+            publish()
+        }
+        // A pin can outlive the server's first page. Only ask the server that lists it.
+        let pinned = pin.map { places.viaHub($0.serverID) ? ChamberServer.localID : $0.serverID }
+        if let pin, pinned == serverID, !sessions.contains(where: { $0.id == pin.id }) {
             Task { [weak self] in
                 guard let session = try? await client.session(id: pin.id), let self,
                       clients[serverID] === client, pinnedSessionID == pin.id else { return }
@@ -641,7 +727,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return sessions
     }
 
-    private func setConnection(_ connection: Connection, for serverID: String) {
+    /// A machine of this Mac's hub is as live as the hub says: its own
+    /// connection is the side link, and while the hub is down so is the machine.
+    private func setConnection(_ connection: Connection, for serverID: String, fromHub: Bool = false) {
+        if places.viaHub(serverID), !fromHub {
+            serverStates[serverID]?.link = connection
+            return
+        }
+        if serverID == ChamberServer.localID, connection != .live {
+            for machine in servers where places.viaHub(machine.id) { setConnection(connection, for: machine.id, fromHub: true) }
+        }
         guard serverStates[serverID]?.connection != connection else { return }
         serverStates[serverID]?.connection = connection
         if connection == .live {
@@ -651,10 +746,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     private func apply(_ event: ActivityEvent, from serverID: String) {
         guard var server = serverStates[serverID] else { return }
-        let others = serverStates.filter { $0.key != serverID }
-        // A hub's word on a machine's session, which the machine's own feed brings too.
-        if let id = event.sessionID, server.activity.sessions[id] == nil,
-           others.values.contains(where: { $0.activity.sessions[id] != nil }) { return }
         let now = Date()
         if let id = event.sessionID { lastHeard[id] = now }
         // Nothing could be heard before the feed connected: a turn already
@@ -689,7 +780,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         default:
             break
         }
-        let wasBusy = !server.activity.busySessionIDs.isEmpty
+        let busyBefore = places.busyRunners(listedBy: serverID)
         var ended: (() -> Void)?
         if case let .executionEnded(id, outcome, at, error) = event {
             let turn = server.activity.activity[id]?.busySince.map { at.timeIntervalSince($0) }
@@ -715,13 +806,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
         server.activity.apply(event)
         serverStates[serverID] = server
-        for (id, other) in others where !other.activity.unknownSessionIDs.isEmpty {
-            serverStates[id]?.activity.yield(to: server.activity)
-        }
         lookUpUnknownSessions(on: serverID)
-        if wasBusy, server.activity.busySessionIDs.isEmpty {
-            // A turn just ended: usage moved, and this is the moment it is worth asking.
-            refreshUsage(on: serverID, ifOlderThan: 30)
+        // The last turn on a server just ended: usage moved, and this is the
+        // moment it is worth asking. The hub's turns are its machines' too.
+        for runner in busyBefore.subtracting(places.busyRunners(listedBy: serverID)) {
+            refreshUsage(on: runner, ifOlderThan: 30)
         }
         publish()
         ended?()
@@ -805,8 +894,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                      status: "Scheduled run failed", strip: "Failed", symbol: "exclamationmark", tint: .red, duration: 12)
     }
 
+    /// A side link's pages are of sessions the hub lists.
     private func lookUpUnknownSessions(on serverID: String) {
-        guard let client = clients[serverID], let unknown = serverStates[serverID]?.activity.unknownSessionIDs else { return }
+        guard !places.viaHub(serverID), let client = clients[serverID],
+              let unknown = serverStates[serverID]?.activity.unknownSessionIDs else { return }
         for id in unknown where sessionLookups.insert("\(serverID) \(id)").inserted {
             Task {
                 if let info = try? await client.session(id: id) { apply(.sessionsListed([info]), from: serverID) }
@@ -851,20 +942,17 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         host?.preferences.setValue(days, forKey: "days")
     }
 
-    /// The server a session belongs to, for routing an action back to it.
-    private func serverID(forSession id: String) -> String? {
-        serverStates.first { _, server in
-            server.activity.activity[id] != nil
-                || server.activity.sessions[id] != nil
-                || server.activity.permissions.contains { $0.sessionID == id }
-                || server.activity.forms.contains { $0.sessionID == id }
-                || server.activity.pages.contains { $0.sessionID == id }
-        }?.key
+    private var places: SessionPlaces {
+        SessionPlaces(servers: servers, states: serverStates.mapValues(\.activity))
     }
+
+    /// The server a session belongs to, for routing an action back to it:
+    /// this Mac's hub for a session on one of its machines.
+    private func serverID(forSession id: String) -> String? { places.speaker(of: id) }
 
     /// A session's model as the catalog of the server it runs on lists it.
     private func catalogModel(forSession id: String) -> CatalogModel? {
-        guard let serverID = serverID(forSession: id), let session = state.sessions[id],
+        guard let serverID = places.runner(of: id), let session = state.sessions[id],
               let provider = session.providerID, let model = session.modelID else { return nil }
         return serverStates[serverID]?.models["\(provider)/\(model)"]
     }
@@ -906,8 +994,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// The server's name, when there is more than one server to tell apart.
     func serverLabel(forSession id: String) -> String? {
-        guard servers.count > 1, let serverID = serverID(forSession: id) else { return nil }
+        guard servers.count > 1, let serverID = places.runner(of: id) else { return nil }
         return servers.first { $0.id == serverID }?.label
+    }
+
+    /// The server a folder is on, for a draft: a machine's for one of the hub's `/nodes/` folders.
+    func placeLabel(serverID: String, directory: String) -> String? {
+        let node = MachinePath.split(directory)?.nodeID
+        return servers.first { node == nil ? $0.id == serverID : $0.nodeID == node }?.label
     }
 
     func workflowServer(_ run: WorkflowRun) -> ChamberServer? {
@@ -967,9 +1061,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     func reply(to permission: PendingPermission, decision: String) {
         guard state.permissions.contains(permission) else { return }
+        // A seed's requests name no folder; the hub needs the session's to find its machine.
+        var routed = permission
+        routed.directory = places.directory(of: permission.sessionID, given: permission.directory)
         perform(.permission(permission.id), on: serverID(forSession: permission.sessionID),
                 success: decision == "reject" ? .rejected : .approved) { client, serverID in
-            try await client.reply(to: permission, decision: decision)
+            try await client.reply(to: routed, decision: decision)
             self.apply(.permissionSettled(sessionID: permission.sessionID, requestID: permission.id), from: serverID)
         }
     }
@@ -984,8 +1081,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// Answers a one-pick form with one of its options.
     func answer(_ form: PendingForm, with option: FormChoice.Option) {
         guard let choice = form.choice, state.forms.contains(form) else { return }
+        var routed = form
+        routed.directory = places.directory(of: form.sessionID, given: form.directory)
         perform(.form(form.id), on: serverID(forSession: form.sessionID)) { client, serverID in
-            try await client.answer(form, key: choice.key, value: option.value)
+            try await client.answer(routed, key: choice.key, value: option.value)
             self.apply(.formSettled(sessionID: form.sessionID, formID: form.id), from: serverID)
         }
     }
@@ -1180,7 +1279,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// host, so only a session on this Mac takes them.
     func dropFiles(_ urls: [URL], on id: String) {
         guard !urls.isEmpty else { return }
-        guard serverID(forSession: id) == ChamberServer.localID else {
+        guard serverID(forSession: id) == ChamberServer.localID, MachinePath.split(state.sessions[id]?.directory ?? "") == nil else {
             host?.log.info("dropped files go to sessions on this Mac only")
             host?.feedback.play(.failure)
             return
@@ -1262,9 +1361,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
         let directory = state.sessions[id]?.directory ?? permission.directory ?? ""
         perform(.permission(permission.id), on: serverID(forSession: id), success: .approved) { [self] client, serverID in
-            let previous = try await client.autoAcceptMode(sessionID: id)
+            let previous = try await client.autoAcceptMode(sessionID: id, directory: directory)
             guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
-            try await client.reply(to: permission, decision: "once")
+            var routed = permission
+            routed.directory = places.directory(of: id, given: permission.directory)
+            try await client.reply(to: routed, decision: "once")
             try Task.checkCancellation()
             apply(.permissionSettled(sessionID: id, requestID: permission.id), from: serverID)
             // A session already on auto has no temporary override to roll back.
@@ -1600,8 +1701,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// The session whose project the error names, busy ones first, else the
     /// session a reply would go to.
     private func clipboardTarget(for text: String) -> String? {
+        // An error names a machine's folder as the machine does, not as the hub lists it.
         let named = state.sessions.values
-            .filter { $0.ownerID == nil && !$0.directory.isEmpty && (text.contains($0.directory) || !$0.isChat && text.contains("/\($0.folder)/")) }
+            .filter { $0.ownerID == nil && !$0.directory.isEmpty
+                && (text.contains(MachinePath.split($0.directory)?.path ?? $0.directory) || !$0.isChat && text.contains("/\($0.folder)/")) }
             .max { lhs, rhs in
                 let a = state.activity[lhs.id], b = state.activity[rhs.id]
                 return (a?.isBusy == true ? 1 : 0, a?.finishedAt ?? .distantPast) < (b?.isBusy == true ? 1 : 0, b?.finishedAt ?? .distantPast)
@@ -1616,7 +1719,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let path = (project as NSString).expandingTildeInPath
         let known = state.sessions.values.first {
             // A chat's folder is its own: a new session never goes into one by name.
-            path.hasPrefix("/") ? $0.directory == path : !$0.isChat && $0.folder.caseInsensitiveCompare(project) == .orderedSame
+            path.hasPrefix("/") ? (MachinePath.split($0.directory)?.path ?? $0.directory) == path
+                : !$0.isChat && $0.folder.caseInsensitiveCompare(project) == .orderedSame
         }
         let directory = known?.directory ?? (path.hasPrefix("/") ? path : nil)
         let serverID = known.flatMap { serverID(forSession: $0.id) }
@@ -1997,9 +2101,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     func decide(_ run: WorkflowRun, approve: Bool) {
-        guard state.workflowsAwaitingApproval.contains(run) else { return }
-        perform(.workflow(run.id), on: workflowServer(run)?.id, success: approve ? .approved : .rejected) { client, _ in
-            try await client.workflow(run.id, approve ? "approve" : "decline")
+        guard state.workflowsAwaitingApproval.contains(run), let server = workflowServer(run) else { return }
+        // A machine's run goes through this Mac's hub, which finds the machine by the run's folder.
+        let folder = places.viaHub(server.id) ? server.nodeID.flatMap { node in run.directory.map { MachinePath.key(nodeID: node, path: $0) } } : nil
+        perform(.workflow(run.id), on: folder == nil ? server.id : ChamberServer.localID, success: approve ? .approved : .rejected) { client, _ in
+            try await client.workflow(run.id, approve ? "approve" : "decline", directory: folder)
         }
     }
 
@@ -2022,7 +2128,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             status = "Switched account"
             detail = "\(from.map { "\($0) ran out" } ?? "Its account ran out"); now on \(to)"
         case let .model(from, toProvider, to):
-            let models = serverStates[serverID]?.models
+            let models = serverStates[places.runner(of: failover.sessionID) ?? serverID]?.models
             let fromName = models?["\(failover.providerID)/\(from)"]?.name ?? from
             status = "Switched model"
             detail = "\(fromName) ran out; now on \(models?["\(toProvider)/\(to)"]?.name ?? to)"
@@ -2041,15 +2147,19 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         for server in servers { refreshUsage(on: server.id, ifOlderThan: age) }
     }
 
+    /// A machine of this Mac's hub is asked through the hub, as Desktop asks it.
     private func refreshUsage(on serverID: String, ifOlderThan age: TimeInterval) {
-        guard let client = clients[serverID], usageRefreshes[serverID] == nil else { return }
+        let viaHub = places.viaHub(serverID)
+        let directory = viaHub ? servers.first { $0.id == serverID }?.nodeID.map(MachinePath.settings) : nil
+        guard let client = clients[viaHub ? ChamberServer.localID : serverID], !viaHub || directory != nil,
+              usageRefreshes[serverID] == nil else { return }
         if let fetched = serverStates[serverID]?.usageFetchedAt, Date().timeIntervalSince(fetched) < age { return }
         usageRefreshes[serverID] = Task {
             defer { usageRefreshes[serverID] = nil }
-            guard let ids = try? await client.quotaProviderIDs() else { return }
+            guard let ids = try? await client.quotaProviderIDs(directory: directory) else { return }
             var results: [ProviderQuota] = []
             for id in ids {
-                if let quota = try? await client.quota(providerID: id) { results.append(quota) }
+                if let quota = try? await client.quota(providerID: id, directory: directory) { results.append(quota) }
             }
             serverStates[serverID]?.usage = ProviderQuota.distinct(results)
             serverStates[serverID]?.usageFetchedAt = Date()
@@ -2059,10 +2169,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     private func scheduleBusyUsageRefresh(on serverID: String) {
-        guard serverStates[serverID]?.activity.busySessionIDs.isEmpty == false else { return }
+        guard places.isBusy(serverID) else { return }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(300))
-            guard let self, self.serverStates[serverID]?.activity.busySessionIDs.isEmpty == false else { return }
+            guard let self, self.places.isBusy(serverID) else { return }
             self.refreshUsage(on: serverID, ifOlderThan: 290)
         }
     }

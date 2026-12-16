@@ -192,6 +192,12 @@ There is nothing to pair. The droplet reads the servers
 client tokens Desktop already holds. It talks to each one directly, or through OpenChamber's
 end-to-end encrypted relay when no direct address answers.
 
+A machine of this Mac's hub (Desktop 2.9's Machines) is heard through this Mac's server,
+which lists, streams and forwards its sessions under `/nodes/<machine>/<path>`, so each
+session shows once and every action names that folder. The machine's own connection, when
+it has a window, brings only what the hub does not: its pages, workflow runs, auto-approval's
+reasons, failovers and scheduled runs.
+
 - **REST** under `/api` for sessions, permission and question replies, quotas, the model
   catalog, a turn's diff and a project's branch.
 - **Events** over `/api/global/event/ws`, resumed from the last event after a reconnect.
