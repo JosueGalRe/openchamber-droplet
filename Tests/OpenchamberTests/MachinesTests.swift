@@ -194,3 +194,20 @@ private struct Places {
     #expect(places.speaker(of: "w2") == Places.sv5.id)
     #expect(places.runner(of: "w2") == Places.sv5.id)
 }
+
+@Test func filesAndAutoApprovalGoOnlyWhereTheSessionIsKnownToBe() {
+    var world = Places()
+    // Heard on This Mac's stream before any list named it: it could be a machine's.
+    world.hub.apply(.executionStarted(sessionID: "u1", at: Date()))
+    let places = world.places()
+    #expect(places.isOnThisMac("s1"))
+    #expect(!places.isOnThisMac("u1"))
+    #expect(!places.isOnThisMac("w1"))
+    #expect(!places.isOnThisMac("r1"))
+
+    #expect(OpenchamberDroplet.autoApprovalFolder(session: "/nodes/f3b16232c208/home/me/app", request: nil) == "/nodes/f3b16232c208/home/me/app")
+    #expect(OpenchamberDroplet.autoApprovalFolder(session: nil, request: "/nodes/f3b16232c208/home/me/app") == "/nodes/f3b16232c208/home/me/app")
+    #expect(OpenchamberDroplet.autoApprovalFolder(session: "", request: "/Users/me/app") == "/Users/me/app")
+    #expect(OpenchamberDroplet.autoApprovalFolder(session: nil, request: nil) == nil)
+    #expect(OpenchamberDroplet.autoApprovalFolder(session: "", request: "") == nil)
+}

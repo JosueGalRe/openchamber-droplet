@@ -1060,10 +1060,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     func reply(to permission: PendingPermission, decision: String) {
-        guard state.permissions.contains(permission) else { return }
+        // A card drawn before a reread still answers the request it was drawn for.
+        guard var routed = state.permissions.matching(permission) else { return }
         // A seed's requests name no folder; the hub needs the session's to find its machine.
-        var routed = permission
-        routed.directory = places.directory(of: permission.sessionID, given: permission.directory)
+        routed.directory = places.directory(of: permission.sessionID, given: routed.directory)
         perform(.permission(permission.id), on: serverID(forSession: permission.sessionID),
                 success: decision == "reject" ? .rejected : .approved) { client, serverID in
             try await client.reply(to: routed, decision: decision)
@@ -1080,9 +1080,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// Answers a one-pick form with one of its options.
     func answer(_ form: PendingForm, with option: FormChoice.Option) {
-        guard let choice = form.choice, state.forms.contains(form) else { return }
-        var routed = form
-        routed.directory = places.directory(of: form.sessionID, given: form.directory)
+        guard let choice = form.choice, var routed = state.forms.matching(form) else { return }
+        routed.directory = places.directory(of: form.sessionID, given: routed.directory)
         perform(.form(form.id), on: serverID(forSession: form.sessionID)) { client, serverID in
             try await client.answer(routed, key: choice.key, value: option.value)
             self.apply(.formSettled(sessionID: form.sessionID, formID: form.id), from: serverID)
@@ -1279,7 +1278,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// host, so only a session on this Mac takes them.
     func dropFiles(_ urls: [URL], on id: String) {
         guard !urls.isEmpty else { return }
-        guard serverID(forSession: id) == ChamberServer.localID, MachinePath.split(state.sessions[id]?.directory ?? "") == nil else {
+        guard places.isOnThisMac(id) else {
             host?.log.info("dropped files go to sessions on this Mac only")
             host?.feedback.play(.failure)
             return
@@ -1358,13 +1357,18 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// ones for a quarter of an hour, then hands it back the mode it had.
     func letRun(_ permission: PendingPermission) {
         let id = permission.sessionID
-        guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
-        let directory = state.sessions[id]?.directory ?? permission.directory ?? ""
+        guard autoRuns[id] == nil, let current = state.permissions.matching(permission) else { return }
+        // OpenChamber finds a session's auto-approval by its folder alone, so
+        // every step names the same one, and none means nothing is sent.
+        guard let directory = Self.autoApprovalFolder(session: state.sessions[id]?.directory, request: current.directory) else {
+            host?.log.info("auto-approval needs the session's folder, which is not known yet")
+            host?.feedback.play(.failure)
+            return
+        }
         perform(.permission(permission.id), on: serverID(forSession: id), success: .approved) { [self] client, serverID in
             let previous = try await client.autoAcceptMode(sessionID: id, directory: directory)
-            guard autoRuns[id] == nil, state.permissions.contains(permission) else { return }
-            var routed = permission
-            routed.directory = places.directory(of: id, given: permission.directory)
+            guard autoRuns[id] == nil, var routed = state.permissions.matching(permission) else { return }
+            routed.directory = directory
             try await client.reply(to: routed, decision: "once")
             try Task.checkCancellation()
             apply(.permissionSettled(sessionID: id, requestID: permission.id), from: serverID)
@@ -1383,6 +1387,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 throw error
             }
         }
+    }
+
+    nonisolated static func autoApprovalFolder(session: String?, request: String?) -> String? {
+        [session, request].compactMap { $0 }.first { !$0.isEmpty }
     }
 
     var pendingRestore: AutoRun? {

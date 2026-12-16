@@ -98,6 +98,10 @@ struct SessionPlaces {
         speaker(of: id).flatMap { runner(of: id, listedBy: $0) }
     }
 
+    /// Whether a path on this Mac means anything to the session: only when its
+    /// listing says it runs here, never on an event alone.
+    func isOnThisMac(_ id: String) -> Bool { runner(of: id) == ChamberServer.localID }
+
     private func runner(of id: String, listedBy speaker: String) -> String? {
         guard speaker == ChamberServer.localID else { return speaker }
         guard let directory = states[speaker]?.sessions[id]?.directory else { return nil }
