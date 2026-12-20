@@ -592,6 +592,12 @@ struct ActivityState: Equatable, Sendable {
         questions.first { $0.sessionID == id }
     }
 
+    func questionSource(_ form: PendingForm) -> String {
+        if let session = sessions[form.sessionID], session.title != "Untitled session" { return session.title }
+        if let id = form.workflowID, let run = workflows[id] { return run.name }
+        return "Session …\(form.sessionID.suffix(6))"
+    }
+
     func details(for page: PendingForm) -> PendingForm? {
         if page.id.hasPrefix("workflow:") {
             return workflows.values.lazy.compactMap { $0.questions.matching(page) }.first
@@ -662,6 +668,9 @@ struct ActivityState: Equatable, Sendable {
             result.heldReasons.merge(state.heldReasons) { current, _ in current }
             result.workflows.merge(state.workflows) { current, _ in current }
         }
+        // Deferred pages outlive archived and deleted sessions. The hub may supply
+        // the session after its machine has supplied the page.
+        result.laterPages.removeAll { result.sessions[$0.sessionID]?.isArchived != false }
         return result
     }
 
@@ -1248,10 +1257,10 @@ enum ActivityWire {
         )
     }
 
-    static func page(id: Any?, sessionID: Any?, title: Any?, directory: String?) -> PendingForm? {
+    static func page(id: Any?, sessionID: Any?, title: Any?, directory: String?, source: PendingForm.Source = .page) -> PendingForm? {
         guard let id = id as? String, let sessionID = sessionID as? String else { return nil }
-        let title = (title as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "A page waits for your answer"
-        return PendingForm(id: id, sessionID: sessionID, title: title, directory: directory, source: .page)
+        let title = (title as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "OpenChamber request …\(id.suffix(6))"
+        return PendingForm(id: id, sessionID: sessionID, title: title, directory: directory, source: source)
     }
 
     /// One session record from `GET /api/session` or `GET /api/session/:id`.

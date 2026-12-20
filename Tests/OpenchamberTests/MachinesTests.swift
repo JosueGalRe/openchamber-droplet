@@ -336,14 +336,14 @@ private struct Places {
     #expect(log == ["read on connect", "live", "frame 0", "frame 1", "frame 2", "read again", "frame 3"])
 }
 
-@Test func aLeadOffThePageIsGoneOnlyWhenTheServerSaysSo() {
+@Test func aSessionOffThePageIsGoneOnlyWhenTheServerSaysSo() {
     let lead = SessionInfo(id: "l1", title: "Lead", directory: "/nodes/f3b16232c208/home/me/app")
-    #expect(OpenchamberDroplet.leadCheck(.success(lead), id: "l1") == .sessionsListed([lead]))
-    #expect(OpenchamberDroplet.leadCheck(.failure(OpenChamberError.http(404)), id: "l1")
+    #expect(OpenchamberDroplet.sessionCheck(.success(lead), id: "l1") == .sessionsListed([lead]))
+    #expect(OpenchamberDroplet.sessionCheck(.failure(OpenChamberError.http(404)), id: "l1")
         == .sessionChanged(SessionChange(sessionID: "l1", isArchived: true)))
-    #expect(OpenchamberDroplet.leadCheck(.failure(OpenChamberError.http(502)), id: "l1") == nil)
-    #expect(OpenchamberDroplet.leadCheck(.failure(URLError(.timedOut)), id: "l1") == nil)
-    #expect(OpenchamberDroplet.leadCheck(.success(nil), id: "l1") == nil)
+    #expect(OpenchamberDroplet.sessionCheck(.failure(OpenChamberError.http(502)), id: "l1") == nil)
+    #expect(OpenchamberDroplet.sessionCheck(.failure(URLError(.timedOut)), id: "l1") == nil)
+    #expect(OpenchamberDroplet.sessionCheck(.success(nil), id: "l1") == nil)
 }
 
 @Test func filesAndAutoApprovalGoOnlyWhereTheSessionIsKnownToBe() {

@@ -210,6 +210,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     public func activate(host: DropletHost) throws {
         self.host = host
         tab = host.preferences.value(forKey: "tab", default: WidgetTab.sessions)
+        presenting = host.preferences.value(forKey: "presenting", default: false)
         pin = host.preferences.value(forKey: "pinnedSession", as: Pin.self)
         if let until = host.preferences.value(forKey: "quietUntil", as: Date.self), until > Date() {
             setQuietUntil(until)
@@ -243,7 +244,6 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         host.shortcuts.register(id: "focus-mode", title: "Toggle OpenChamber focus for 30 minutes", defaultShortcut: nil) { [weak self] in
             self?.toggleQuiet()
         }
-        presenting = host.preferences.value(forKey: "presenting", default: false)
         if !host.environment.isHarness {
             resumeAutoRuns()
             let away = AwayWatcher { [weak self] since in self?.cameBack(awaySince: since) }
@@ -519,6 +519,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 let client = OpenChamberClient(server: server, route: route)
                 let id = server.id
                 clients[id] = client
+                sessionLookups = sessionLookups.filter { !$0.hasPrefix("\(id) ") }
                 if !isLink { serverStates[id]?.route = route.description }
                 setConnection(.connecting, for: id)
                 // The snapshot is read once the stream is ready, so what happens
@@ -762,27 +763,32 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// Takes in the server's recent sessions. A lead that asked something and
-    /// is not on the page is asked after by id: a page can leave out a lead
-    /// that still asks. This Mac's list says how its hub sees each machine.
+    /// A session missing from the first page may still have a lead or deferred
+    /// question, or it may have been archived while the feed was disconnected.
     private func listSessions(_ client: OpenChamberClient, serverID: String) async throws -> [SessionInfo] {
         let readsMachines = serverID == ChamberServer.localID && servers.contains { places.viaHub($0.id) }
         async let details: [MachineMark]? = readsMachines ? (try? await client.machines()) : nil
         let (sessions, marks) = try await client.recentSessions()
         let machines = await details
         try ensureCurrent(client, serverID)
-        let asking = serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? []
-        for id in Set(asking).subtracting(sessions.map(\.id)) {
+        var asking = Set(serverStates[serverID]?.activity.leadQuestions.map(\.sessionID) ?? [])
+        for page in state.laterPages where serverStates[serverID]?.activity.sessions[page.sessionID] != nil {
+            asking.insert(page.sessionID)
+        }
+        for id in asking.subtracting(sessions.map(\.id)) {
+            let directory = serverStates[serverID]?.activity.sessions[id]?.directory
             Task { [weak self] in
                 let result: Result<SessionInfo?, Error>
-                do { result = .success(try await client.session(id: id)) } catch { result = .failure(error) }
-                guard let self, clients[serverID] === client, let event = Self.leadCheck(result, id: id) else { return }
+                do { result = .success(try await client.session(id: id, directory: directory)) } catch { result = .failure(error) }
+                guard let self, clients[serverID] === client, let event = Self.sessionCheck(result, id: id) else { return }
                 apply(event, from: serverID)
             }
         }
         apply(.sessionsListed(sessions), from: serverID)
         if serverID == ChamberServer.localID {
             for machine in servers where places.viaHub(machine.id) {
+                // The machine's deferred pages can arrive before the hub connects.
+                lookUpUnknownSessions(on: machine.id)
                 let mark = marks.first { $0.nodeID == machine.nodeID }?.adding(machines?.first { $0.nodeID == machine.nodeID })
                 serverStates[machine.id]?.mark = mark
                 serverStates[machine.id]?.route = mark?.routeDescription
@@ -802,9 +808,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         return sessions
     }
 
-    /// What the server's word on a lead missing from its page means: gone
+    /// What the server's word on a session missing from its page means: gone
     /// only when it has no such session; still asking when it cannot say.
-    nonisolated static func leadCheck(_ result: Result<SessionInfo?, Error>, id: String) -> ActivityEvent? {
+    nonisolated static func sessionCheck(_ result: Result<SessionInfo?, Error>, id: String) -> ActivityEvent? {
         switch result {
         case let .success(info): info.map { .sessionsListed([$0]) }
         case .failure(OpenChamberError.http(404)): .sessionChanged(SessionChange(sessionID: id, isArchived: true))
@@ -1016,17 +1022,26 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let listedBy = places.viaHub(serverID) ? ChamberServer.localID : serverID
         guard let client = clients[listedBy], let listed = serverStates[listedBy]?.activity.sessions,
               let unknown = serverStates[serverID]?.activity.unknownSessionIDs else { return }
+        let node = listedBy == serverID ? nil : servers.first { $0.id == serverID }?.nodeID
+        let directory = node.map { MachinePath.key(nodeID: $0, path: "/") }
         for id in unknown where listed[id] == nil {
-            let key = "\(listedBy) \(id)"
+            // A miss by id alone must not suppress a lookup on a specific machine.
+            let key = "\(listedBy) \(serverID) \(id)"
             guard sessionLookups.insert(key).inserted else { continue }
             Task { [weak self] in
                 do {
-                    guard let info = try await client.session(id: id), let self, clients[listedBy] === client else { return }
+                    guard let info = try await client.session(id: id, directory: directory),
+                          let self, clients[listedBy] === client, serverStates[listedBy]?.activity.sessions[id] == nil else { return }
                     apply(.sessionsListed([info]), from: listedBy)
                 } catch OpenChamberError.http(404) {
+                    // Remember missing sessions until reconnect; snapshots can keep listing their pages.
                 } catch {
                     try? await Task.sleep(for: .seconds(30))
-                    self?.sessionLookups.remove(key)
+                    guard let self, clients[listedBy] === client else { return }
+                    sessionLookups.remove(key)
+                    if serverStates[serverID]?.activity.laterPages.contains(where: { $0.sessionID == id }) == true {
+                        lookUpUnknownSessions(on: serverID)
+                    }
                 }
             }
         }
@@ -2025,7 +2040,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 if detail == nil {
                     try? await Task.sleep(for: .seconds(3))
                     guard !Task.isCancelled else { return }
-                    detail = try? await client.renderedPage(request)
+                    detail = try? await client.renderedPage(request, recentOnly: true)
                 }
                 guard let self, !Task.isCancelled else { return }
                 pageLookups[page.requestID] = nil
@@ -2296,20 +2311,21 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             announcedForms.insert(form.requestID)
             guard !openChamberIsInFront else { continue }
             let session = state.sessions[form.sessionID]
+            let title = state.questionSource(form)
             let meta = ([form.moreQuestions > 0 ? "+\(form.moreQuestions) more" : nil, session?.project, serverLabel(forSession: form.sessionID)])
                 .compactMap { $0 }.joined(separator: " · ")
             let buttons = QuestionButtons(answerActions(for: form), presenting: presenting)
             _ = host.hud.present(DropletHUDRequest(
                 id: formHUDID(form.requestID), duration: nil, priority: .high,
-                accessibilityLabel: "\(session?.title ?? "A session") asks a question", isExpanded: true, expandedContentHeight: buttons.height
+                accessibilityLabel: "\(title) asks a question", isExpanded: true, expandedContentHeight: buttons.height
             ) {
                 NoticeStrip(motion: .waiting, symbol: "questionmark.bubble.fill", label: "Question", tint: .orange)
             } expanded: { [weak self] in
                 self.map { droplet in NoticeCard(
                     droplet: droplet, action: .form(form.requestID),
                     provider: session?.providerID ?? "", symbol: "questionmark", tint: .orange,
-                    title: session?.title ?? "A session", status: "Asks", meta: meta, detail: form.title, style: .question,
-                    questionButtons: buttons,
+                    title: title, status: "Asks", meta: meta, detail: form.title, style: .question,
+                    question: form, questionButtons: buttons,
                     onOpen: { self?.openSession(form.sessionID) }
                 ) }
             })
@@ -2810,13 +2826,15 @@ private extension OpenchamberDroplet {
     /// What the harness shows: no network, This Mac and a machine of its hub,
     /// one of everything. `OPENCHAMBER_SAMPLE` takes words for other states:
     /// `idle` (nothing runs), `quiet` (nothing asks), `question` (answer buttons),
-    /// `answer` (question editor), `long` (long labels), `overflow` (a multiline
+    /// `later` (deferred questions), `archived` (their session was archived),
+    /// `presenting`, `answer` (question editor), `long` (long labels), `overflow` (a multiline
     /// answer), `usage` (the Usage page), and how the hub sees the machine:
     /// `unreachable`, `refused`, `needs_update`, `checking` or `stale`.
     func loadSample() {
         let now = Date()
         let flags = Set((ProcessInfo.processInfo.environment["OPENCHAMBER_SAMPLE"] ?? "").split(separator: " ").map(String.init))
         if flags.contains("usage") { tab = .usage }
+        if flags.contains("presenting") { presenting = true }
         let mac = ChamberServer(id: ChamberServer.localID, label: "This Mac", directURLs: [URL(string: "http://127.0.0.1:4097")!], relay: nil, token: "", headers: [:])
         let machineName = flags.contains("long") ? "SV5BHFC63 build server, second floor" : "SV5BHFC63"
         let machine = ChamberServer(id: "sv5", label: machineName, directURLs: [], relay: nil, token: "", headers: [:], nodeID: "f3b16232c208")
@@ -2919,6 +2937,13 @@ private extension OpenchamberDroplet {
         ]).map { [pull.key: $0] } ?? [:]
         scheduledSessions = ["w1": "Nightly dependency check"]
         focusedSessionID = "s1"
+        if flags.contains("later") || flags.contains("archived") {
+            serverStates[machine.id]?.activity.laterPages = ["Which API version should we support?", "When should we switch?"].map {
+                PendingForm(id: $0, sessionID: "w1", title: $0, source: .later,
+                            fields: [FormChoice(key: "answer", options: [], custom: true, title: $0)])
+            }
+            if flags.contains("archived") { serverStates[mac.id]?.activity.sessions["w1"]?.isArchived = true }
+        }
         if flags.contains("answer") || flags.contains("question") {
             let labels = flags.contains("overflow")
                 ? ["Run tests on this Mac using the current checkout and all local changes", "Run tests on Devbox"]

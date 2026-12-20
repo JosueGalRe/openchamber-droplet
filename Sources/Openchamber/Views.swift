@@ -592,7 +592,7 @@ private struct QuestionEditor: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 HStack(spacing: DroppySpacing.sm) {
-                    Text(verbatim: tooLong ? "Answer too long" : status == .failed ? "Failed" : droplet.state.sessions[form.sessionID]?.title ?? "")
+                    Text(verbatim: tooLong ? "Answer too long" : status == .failed ? "Failed" : droplet.state.questionSource(form))
                         .font(.system(size: 12)).lineLimit(1)
                         .foregroundStyle(tooLong || status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
                     Spacer(minLength: 0)
@@ -912,14 +912,15 @@ private struct SessionsPage: View {
     private func requestItem(_ request: PendingRequest, number: Int?, selected: Bool) -> DropletLiquidMenuItem {
         let session = request.sessionID.flatMap { state.sessions[$0] }
         let machine = request.sessionID.flatMap(droplet.serverLabel(forSession:))
-        let (title, symbol, server): (String, String, String?) = switch request {
-        case let .permission(permission): (session?.title ?? permission.action, "hand.raised", machine)
-        case .question: (session?.title ?? "Question", "questionmark.bubble", machine)
-        case let .workflow(run): (run.name, "square.stack.3d.up", droplet.workflowServer(run)?.label)
+        let (title, symbol, server, group): (String, String, String?, String?) = switch request {
+        case let .permission(permission): (session?.title ?? permission.action, "hand.raised", machine, nil)
+        case let .question(form) where droplet.presenting: (state.questionSource(form), "questionmark.bubble", machine, nil)
+        case let .question(form): (form.title, "questionmark.bubble", machine, state.questionSource(form))
+        case let .workflow(run): (run.name, "square.stack.3d.up", droplet.workflowServer(run)?.label, nil)
         }
         let elapsed = droplet.requestSince[request.id].map { Formatting.elapsed(Date().timeIntervalSince($0)) }
         let label = (number.map { "\($0). " } ?? "") + [title, server, elapsed].compactMap { $0 }.joined(separator: " · ")
-        return DropletLiquidMenuItem(id: request.id, title: label, systemImage: symbol, isSelected: selected) {
+        return DropletLiquidMenuItem(id: request.id, title: label, systemImage: symbol, isSelected: selected, groupTitle: group) {
             self.selected = request.id
         }
     }
@@ -1359,9 +1360,10 @@ private struct FormView: View {
                     .font(.system(size: context.isNarrow ? 14 : 15, weight: .semibold))
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(2)
+                    .help(form.title)
             }
             let status = droplet.actions[.form(form.requestID)]
-            let meta = [droplet.serverLabel(forSession: form.sessionID), session?.title ?? "A session asks", session?.project]
+            let meta = [droplet.state.questionSource(form), droplet.serverLabel(forSession: form.sessionID), session?.project]
                 .compactMap { $0 }.joined(separator: " · ")
             HStack(spacing: DroppySpacing.xsm) {
                 Text(verbatim: status?.rawValue ?? meta)
@@ -2826,6 +2828,7 @@ struct NoticeCard: View {
     let detail: String?
     let style: Style
     var actions: [NoticeAction] = []
+    var question: PendingForm? = nil
     var questionButtons: QuestionButtons? = nil
     var permission: PendingPermission? = nil
     /// Set when the turn can be undone: a ↺ beside the ↗.
@@ -2858,7 +2861,7 @@ struct NoticeCard: View {
                     .offset(x: 5, y: 5)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: title)
+                    Text(verbatim: question.map(droplet.state.questionSource) ?? title)
                         .font(.system(size: done ? 15 : 13, weight: .semibold))
                         .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                         .lineLimit(done ? 2 : 1)

@@ -56,9 +56,8 @@ extension PendingForm {
 
     static func laterPages(_ rows: [[String: Any]]) -> [PendingForm] {
         rows.compactMap { row in
-            guard row["status"] as? String == "open", let id = row["callID"] as? String,
-                  let sessionID = row["sessionID"] as? String else { return nil }
-            return PendingForm(id: id, sessionID: sessionID, title: "A page waits for your answer", source: .later)
+            guard row["status"] as? String == "open" else { return nil }
+            return ActivityWire.page(id: row["callID"], sessionID: row["sessionID"], title: row["title"], directory: nil, source: .later)
         }
     }
 
@@ -167,10 +166,18 @@ extension PendingForm {
         }
         guard nodes.isEmpty, !questions.isEmpty, Set(questions.map(\.key)).count == questions.count,
               questions.allSatisfy({ Set($0.options.map(\.value)).count == $0.options.count }) else { return false }
+        let extra = notes.filter { note in !questions.contains { $0.title == note } }
+        let first = questions[0]
+        if first.buttons && !notes.contains(first.title) {
+            title = extra.first ?? first.title
+        } else if !first.buttons && first.title == first.key {
+            title = extra.first ?? (inline || title.isEmpty ? first.key : title)
+            if extra.isEmpty { questions[0].title = title }
+        } else {
+            title = first.title
+        }
         fields = questions
         moreQuestions = questions.count - 1
-        let extra = notes.filter { note in !questions.contains { $0.title == note } }
-        title = extra.first ?? questions[0].title
         if !extra.isEmpty { context = extra.joined(separator: "\n") }
         return true
     }

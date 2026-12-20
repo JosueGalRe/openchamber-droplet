@@ -163,6 +163,51 @@ send = Button("Run", "primary", "run")
     #expect(state.pendingCount == 0)
 }
 
+@Test func deferredQuestionsWaitForTheirSessionAcrossServers() {
+    var machine = ActivityState(), hub = ActivityState()
+    machine.laterPages = PendingForm.laterPages([
+        ["status": "open", "sessionID": "ses_0123456789", "callID": "old"],
+        ["status": "open", "sessionID": "s", "callID": "one"],
+        ["status": "open", "sessionID": "s", "callID": "two"],
+    ])
+    func merged() -> ActivityState { .merged([machine, hub]) }
+    #expect(merged().pendingCount == 0)
+    #expect(machine.unknownSessionIDs == ["ses_0123456789", "s"])
+    hub.apply(.sessionsListed([SessionInfo(id: "s", title: "Build", directory: "/repo", isArchived: true)]))
+    #expect(merged().phase(at: Date()) == .idle)
+    hub.apply(.sessionChanged(SessionChange(sessionID: "s", isArchived: false)))
+    #expect(merged().waitingSessionIDs == ["s"])
+    #expect(merged().questions.map(\.id) == ["one", "two"])
+    #expect(merged().questionSource(machine.laterPages[1]) == "Build")
+    #expect(merged().questionSource(machine.laterPages[0]) == "Session …456789")
+    hub.apply(.sessionChanged(SessionChange(sessionID: "s", isArchived: true)))
+    #expect(merged().requests.isEmpty)
+    hub.apply(.sessionDeleted("s"))
+    #expect(merged().requests.isEmpty)
+}
+
+@Test func deferredCardShowsTheQuestionInsteadOfTheIntroduction() throws {
+    let input: [String: Any] = ["answerLater": true, "title": "Build settings", "ui": """
+    root = Stack([intro, target])
+    intro = Callout("The build is ready.")
+    target = Choice("target", ["Local", "CI"], "Where should I run the tests?")
+    """]
+    let form = try #require(PendingForm.rendered(input, sessionID: "s", callID: "c"))
+    #expect(form.title == "Where should I run the tests?")
+    #expect(form.context == "The build is ready.")
+
+    var unlabeled = input
+    unlabeled["ui"] = #"root = Stack([Choice("target", ["Local", "CI"])])"#
+    #expect(PendingForm.rendered(unlabeled, sessionID: "s", callID: "c")?.title == "Build settings")
+
+    let text = """
+    ```openui-lang
+    root = Stack([Callout("Ready."), Card("Run tests?", [Button("Yes"), Button("No")])])
+    ```
+    """
+    #expect(PendingForm.reply(in: text, sessionID: "s", messageID: "m")?.title == "Run tests?")
+}
+
 @Test func aWorkflowAskMatchesTheExactRunAndKey() throws {
     let run = try #require(ActivityWire.workflowRun(from: [
         "id": "run", "parentSessionId": "s", "origin": "panel", "name": "Build", "state": "waiting",
@@ -173,6 +218,7 @@ send = Button("Run", "primary", "run")
     let pending = PendingForm(id: "workflow:panel:run:q", sessionID: "s", title: "Where?", source: .page)
     let ask = try #require(state.details(for: pending))
     #expect(ask.workflowID == "run")
+    #expect(state.questionSource(ask) == "Build")
     let choice = try #require(ask.choice)
     let answers = QuestionAnswers(picks: ["q": ["CI"]], note: "After lunch")
     #expect(answers.workflowBody(choice) as? [String: String] == ["choice": "CI", "key": "q", "note": "After lunch"])

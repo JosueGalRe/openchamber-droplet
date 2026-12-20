@@ -586,8 +586,8 @@ actor OpenChamberClient {
         return (body?["nodes"] as? [[String: Any]] ?? []).compactMap(MachineMark.init)
     }
 
-    func session(id: String) async throws -> SessionInfo? {
-        let body = try await json("GET", "api/session/\(id.urlPathEncoded)") as? [String: Any]
+    func session(id: String, directory: String? = nil) async throws -> SessionInfo? {
+        let body = try await json("GET", "api/session/\(id.urlPathEncoded)", directory: directory) as? [String: Any]
         guard let info = (body?["data"] as? [String: Any]).flatMap(ActivityWire.session(from:)) else { return nil }
         return !server.isLocal && Self.isOnMachine(info.directory) ? nil : info
     }
@@ -641,17 +641,19 @@ actor OpenChamberClient {
         return (id, text)
     }
 
-    private func recentMessages(sessionID: String, directory: String?) async throws -> [[String: Any]] {
-        let body = try await json("GET", "api/session/\(sessionID.urlPathEncoded)/message",
-                                  query: [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "order", value: "desc")],
-                                  directory: directory)
-        guard let messages = (body as? [String: Any])?["data"] as? [[String: Any]] else { throw OpenChamberError.invalidResponse }
-        return messages
+    private func messagePage(sessionID: String, directory: String?, assistantOnly: Bool = false,
+                             cursor: String? = nil) async throws -> (messages: [[String: Any]], next: String?) {
+        var query = [URLQueryItem(name: "limit", value: "50"),
+                     cursor.map { URLQueryItem(name: "cursor", value: $0) } ?? URLQueryItem(name: "order", value: "desc")]
+        if assistantOnly { query.append(URLQueryItem(name: "type", value: "assistant")) }
+        let body = try await json("GET", "api/session/\(sessionID.urlPathEncoded)/message", query: query, directory: directory) as? [String: Any]
+        guard let messages = body?["data"] as? [[String: Any]] else { throw OpenChamberError.invalidResponse }
+        return (messages, (body?["cursor"] as? [String: Any])?["next"] as? String)
     }
 
     /// A long turn's prompt may be beyond the first page of messages.
     func turn(sessionID: String, directory: String?) async throws -> RecoveredTurn {
-        let messages = try await recentMessages(sessionID: sessionID, directory: directory)
+        let messages = try await messagePage(sessionID: sessionID, directory: directory).messages
         var turn = ActivityWire.turn(from: messages, sessionID: sessionID)
         if turn.promptID == nil, let (id, text) = try await lastPrompt(sessionID: sessionID, directory: directory) {
             turn.promptID = id
@@ -679,8 +681,18 @@ actor OpenChamberClient {
         return PendingForm.laterPages(rows)
     }
 
-    func renderedPage(_ page: PendingForm) async throws -> PendingForm? {
-        try await page.rendered(in: recentMessages(sessionID: page.sessionID, directory: page.directory))
+    func renderedPage(_ page: PendingForm, recentOnly: Bool = false) async throws -> PendingForm? {
+        // shortcut: cap deferred history at 200 messages until the server lists question titles.
+        var cursor: String?
+        for _ in 0..<(page.source == .later && !recentOnly ? 4 : 1) {
+            try Task.checkCancellation()
+            let (messages, next) = try await messagePage(sessionID: page.sessionID, directory: page.directory,
+                                                         assistantOnly: true, cursor: cursor)
+            if let form = page.rendered(in: messages) { return form }
+            guard let next, !next.isEmpty, next != cursor, !messages.isEmpty else { break }
+            cursor = next
+        }
+        return nil
     }
 
     func answer(_ form: PendingForm, with answers: QuestionAnswers) async throws {
@@ -703,7 +715,7 @@ actor OpenChamberClient {
                       current.id == form.id, current.fields == form.fields else { throw OpenChamberError.questionChanged }
             } else {
                 // Unlike a form reply, a synthetic input would resume even a newer turn.
-                let messages = try await recentMessages(sessionID: form.sessionID, directory: form.directory)
+                let messages = try await messagePage(sessionID: form.sessionID, directory: form.directory).messages
                 guard ActivityWire.turn(from: messages, sessionID: form.sessionID).replyForm?.id == form.id else {
                     throw OpenChamberError.questionChanged
                 }
