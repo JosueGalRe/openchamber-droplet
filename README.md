@@ -83,7 +83,14 @@ switch.
 
 ### Talking back without a window
 
-Click **Reply** in an expanded session to type in the shelf. **Queue** sends the
+Pick a short answer on the card, or use **More…** or **Answer…** to select several
+options, type your own answer or reply to several questions on the shelf. This
+works for OpenCode forms, lead and workflow questions, and OpenChamber pages
+and chat cards with choices, buttons or text fields. For HTML and more complex
+pages, send a note or open the full page. Secrets stay in OpenChamber.
+
+Use the reply arrow on a Done card or **Reply** in an expanded session to type
+in the shelf. **Queue** sends the
 message after the current turn. **+** starts a session in a recent project: pick
 the project to type, or choose **Dictate instead**. A failed send keeps the draft
 for **Retry**. If creating the session succeeded, the retry uses that same session.

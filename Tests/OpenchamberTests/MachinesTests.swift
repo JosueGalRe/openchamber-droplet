@@ -237,13 +237,29 @@ private struct Places {
             SessionInfo(id: "x1", title: "Gone machine", directory: "/nodes/aaaaaaaaaaaa/home/me"),
         ]))
         // The machine's own connection: a page of a session only the hub lists.
-        link.apply(.pagesListed([PendingForm(id: "pg1", sessionID: "w1", title: "Pick one", directory: "/home/me/app")]))
+        link.apply(.pagesListed([PendingForm(id: "pg1", sessionID: "w1", title: "Pick one", directory: "/home/me/app", source: .page)]))
         remote.apply(.sessionsListed([SessionInfo(id: "r1", title: "Remote", directory: "/srv/app")]))
     }
 
     func places(_ servers: [ChamberServer] = [mac, sv5, devbox]) -> SessionPlaces {
         SessionPlaces(servers: servers, states: [Self.mac.id: hub, Self.sv5.id: link, Self.devbox.id: remote])
     }
+}
+
+@Test func pageAnswersGoToTheWaitingMachineAndFormsGoThroughTheHub() {
+    var world = Places()
+    let page = world.link.pages[0]
+    let later = PendingForm(id: "later", sessionID: "w1", title: "Later", source: .later)
+    world.link.laterPages = [later]
+    let places = world.places()
+    #expect(places.destination(for: page)?.serverID == Places.sv5.id)
+    #expect(places.destination(for: later)?.serverID == Places.sv5.id)
+    #expect(places.destination(for: later)?.directory == "/home/me/app")
+    let form = PendingForm(id: "f", sessionID: "w1", title: "Question")
+    #expect(places.destination(for: form)?.serverID == ChamberServer.localID)
+    #expect(places.destination(for: form)?.directory == "/nodes/f3b16232c208/home/me/app")
+    world.link.apply(.pageSettled(sessionID: "w1", pageID: page.id))
+    #expect(world.places().destination(for: page) == nil)
 }
 
 @Test func theHubSpeaksForAMachinesSessionsAndTheMachineRunsThem() {

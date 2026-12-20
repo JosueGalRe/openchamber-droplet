@@ -254,7 +254,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
         ["type": "assistant", "id": "m3", "content": [["type": "reasoning", "text": "…"], tool("c1", "completed", ["filePath": "/r/a.ts"]), tool("c2", "error", ["command": "pnpm test"])]],
         ["type": "user", "id": "m2", "text": "Fix the table"],
         ["type": "assistant", "id": "m1", "content": [tool("c0", "completed", [:])]],
-    ])
+    ], sessionID: "s1")
     #expect(turn.promptID == "m2")
     #expect(turn.prompt == "Fix the table")
     #expect(turn.calls.map(\.id) == ["c1", "c2", "c3"])
@@ -267,7 +267,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
         ["type": "assistant", "id": "m9", "content": [tool("c9", "running", [:])]],
         ["type": "idle", "id": "m8"],
         ["type": "assistant", "id": "m7", "content": [tool("c7", "completed", [:])]],
-    ])
+    ], sessionID: "s1")
     #expect(partial.promptID == nil)
     #expect(partial.calls.map(\.id) == ["c9"])
 }
@@ -286,7 +286,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     let secret: [String: Any] = ["type": "openchamber:page-waiting",
                                  "properties": ["sessionID": "s2", "directory": "/r", "page": ["id": "call_2", "title": ""]]]
     state.apply(ActivityWire.event(from: secret, now: t0)!)
-    #expect(state.pages.last == PendingForm(id: "call_2", sessionID: "s2", title: "A page waits for your answer", directory: "/r"))
+    #expect(state.pages.last == PendingForm(id: "call_2", sessionID: "s2", title: "A page waits for your answer", directory: "/r", source: .page))
     #expect(ActivityState.merged([state]).phase(at: t0) == .waiting(count: 2))
 
     state.apply(ActivityWire.event(from: ["type": "openchamber:page-settled", "properties": ["sessionID": "s1", "pageID": "call_1"]], now: t0)!)
@@ -629,14 +629,15 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(form?.choice == FormChoice(key: "tz", options: [
         .init(value: "utc", label: "UTC everywhere", recommended: true),
         .init(value: "local", label: "The user's timezone", recommended: false),
-    ], custom: true))
+    ], custom: true, title: "Which timezone?"))
 
-    // Two fields, or a field without options, are answered in OpenChamber.
+    // Two fields, or a field without options, use the editor.
     let two = ActivityWire.form(from: ["id": "f2", "sessionID": "s1", "fields": [
         ["key": "a", "type": "string", "options": [["value": "x", "label": "X"]]],
         ["key": "b", "type": "boolean"],
     ]], directory: nil)
     #expect(two?.choice == nil)
+    #expect(two?.fields.count == 2)
     #expect(ActivityWire.form(from: ["id": "f3", "sessionID": "s1", "fields": [["key": "a", "type": "string"]]], directory: nil)?.choice == nil)
 }
 

@@ -113,6 +113,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     @Published private(set) var actions: [Action: ActionStatus] = [:]
     @Published private(set) var draft: PromptDraft?
     @Published var draftText = ""
+    @Published var answers = QuestionAnswers()
     @Published private(set) var voice: VoiceState = .idle
     /// Commands, messages and errors stay off the notch while this is on.
     @Published private(set) var presenting = false
@@ -172,6 +173,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     private var announcedHeld: [String: String] = [:]
     private var announcedWorkflows: Set<String> = []
     private var announcedForms: Set<String> = []
+    private var pageLookups: [String: Task<Void, Never>] = [:]
+    private var pageDetails: [String: PendingForm] = [:]
     /// Turns that ended while the last Done card was up, so it can say "2 done".
     private var recentTurnEnds: [Date] = []
     private var usageWarnings: Set<String> = []
@@ -344,6 +347,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     static let defaultQuickReplies = ["Commit it", "Run the tests", "Continue"]
 
     func quickReplies(for id: String, reviewing: Bool = false) -> [String] {
+        guard state.question(for: id) == nil else { return [] }
         let stored = host?.preferences.value(forKey: "quickReplies", default: Self.defaultQuickReplies) ?? Self.defaultQuickReplies
         let activity = state.activity[id]
         return Self.replies(stored, failed: activity?.failedAt != nil, diff: turnDiffs[id],
@@ -446,6 +450,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     private func stopFeeds() {
         feeds.values.forEach { $0.cancel() }
+        pageLookups.values.forEach { $0.cancel() }
+        pageLookups = [:]
+        pageDetails = [:]
         usageRefreshes.values.forEach { $0.cancel() }
         textFlush?.cancel()
         textFlush = nil
@@ -711,6 +718,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let seed = try await client.seed()
         try ensureCurrent(client, serverID)
         guard case let .seeded(busy, _, _, pages, complete) = seed else { throw OpenChamberError.invalidResponse }
+        // A snapshot can catch up with a page missing from history on its first read.
+        for page in pages + (serverStates[serverID]?.activity.laterPages ?? [])
+            where pageDetails[page.requestID]?.canAnswer == false {
+            pageDetails[page.requestID] = nil
+        }
         guard isLink else {
             apply(seed, from: serverID)
             // Nothing could be heard before the feed connected: a turn already
@@ -834,7 +846,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         switch event {
         case .heard:
             return
-        case let .toolStarted(id, _, _), let .toolFinished(id, _, _), let .stepEnded(id, _), let .textEnded(id, _):
+        case let .toolStarted(id, _, _), let .toolFinished(id, _, _), let .stepEnded(id, _), let .textEnded(id, _, _):
             lastProgress[id] = now
         case let .executionStarted(id, _), let .executionEnded(id, _, _, _):
             lastProgress[id] = now
@@ -854,7 +866,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             return
         case let .reasoningStarted(id), let .reasoningEnded(id, _):
             pendingReasoning[serverID]?[id] = nil
-        case let .textStarted(id), let .textEnded(id, _), let .executionEnded(id, _, _, _):
+        case let .textStarted(id), let .textEnded(id, _, _), let .executionEnded(id, _, _, _):
             // The block these words belonged to is over; the event says the rest.
             pendingText[serverID]?[id] = nil
         default:
@@ -881,6 +893,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             countToday { $0.answered += 1 }
         case let .formSettled(sessionID, formID) where server.activity.forms.contains { $0.id == formID && $0.sessionID == sessionID }:
             countToday { $0.answered += 1 }
+        case let .pageSettled(sessionID, pageID) where (server.activity.pages + server.activity.laterPages).contains { $0.id == pageID && $0.sessionID == sessionID }:
+            countToday { $0.answered += 1 }
         default:
             break
         }
@@ -902,12 +916,28 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     // MARK: OpenChamber's UI stream
 
-    /// Scheduled-task runs and PR states, which only OpenChamber's UI stream
-    /// carries, for as long as the main feed is up: it ends with it.
+    /// Scheduled runs, PR states and deferred pages, for the life of the main feed.
     private func runUIFeed(_ client: OpenChamberClient, serverID: String) async {
+        while !Task.isCancelled, clients[serverID] === client {
+            let events = try? await client.uiEvents()
+            if let pages = try? await client.laterPages(), clients[serverID] === client, !Task.isCancelled {
+                serverStates[serverID]?.activity.laterPages = pages
+                lookUpUnknownSessions(on: serverID)
+                publish()
+            }
+            if let events {
+                await receiveUIEvents(events, client: client, serverID: serverID)
+                if clients[serverID] === client { serverStates[serverID]?.uiConnectionID = nil }
+            }
+            // A relay carries REST but cannot stream the updates.
+            try? await Task.sleep(for: .seconds(60))
+        }
+    }
+
+    private func receiveUIEvents(_ events: AsyncThrowingStream<UIEvent, Error>, client: OpenChamberClient, serverID: String) async {
         do {
-            guard let events = try await client.uiEvents() else { return }
             for try await event in events {
+                guard !Task.isCancelled, clients[serverID] === client else { return }
                 switch event {
                 case let .ready(connectionID):
                     serverStates[serverID]?.uiConnectionID = connectionID
@@ -916,6 +946,11 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     await scheduledTaskRan(projectID: projectID, taskID: taskID, status: status, sessionID: sessionID, on: serverID)
                 case let .pulls(states):
                     applyPullStates(states)
+                case let .laterPages(id, pages):
+                    serverStates[serverID]?.activity.laterPages.removeAll { $0.sessionID == id }
+                    serverStates[serverID]?.activity.laterPages += pages
+                    lookUpUnknownSessions(on: serverID)
+                    publish()
                 }
             }
         } catch is CancellationError {
@@ -1189,13 +1224,46 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// Answers a one-pick form with one of its options.
-    func answer(_ form: PendingForm, with option: FormChoice.Option) {
-        guard let choice = form.choice, var routed = state.forms.matching(form) else { return }
-        routed.directory = places.directory(of: form.sessionID, given: routed.directory)
-        perform(.form(form.id), on: serverID(forSession: form.sessionID)) { client, serverID in
-            try await client.answer(routed, key: choice.key, value: option.value)
-            self.apply(.formSettled(sessionID: form.sessionID, formID: form.id), from: serverID)
+    private func answer(_ form: PendingForm, with answers: QuestionAnswers) {
+        guard !presenting, var routed = state.current(form), routed.fields == form.fields,
+              let route = places.destination(for: routed), answers.ready(for: routed) else { return }
+        routed.directory = route.directory
+        let action = Action.form(form.requestID)
+        guard draft?.action != action || draft?.serverID == route.serverID else { return }
+        perform(action, on: route.serverID) { [self] client, serverID in
+            guard !presenting, state.current(form)?.fields == form.fields,
+                  places.destination(for: form)?.serverID == serverID else { throw OpenChamberError.questionChanged }
+            do {
+                try await client.answer(routed, with: answers)
+            } catch OpenChamberError.questionChanged {
+                guard !Task.isCancelled, clients[serverID] === client else { return }
+                if case .reply = form.source {
+                    apply(.replySettled(sessionID: form.sessionID, replyID: form.id), from: serverID)
+                } else if let info = try? await client.session(id: form.sessionID), clients[serverID] === client {
+                    apply(.sessionsListed([info]), from: serverID)
+                }
+                if draft?.action == action { cancelDraft() }
+                throw OpenChamberError.questionChanged
+            } catch {
+                if !Task.isCancelled, clients[serverID] === client, state.current(form) == nil, draft?.action == action {
+                    cancelDraft()
+                }
+                throw error
+            }
+            guard !Task.isCancelled, clients[serverID] === client else { return }
+            if draft?.action == action { cancelDraft() }
+            switch form.source {
+            case .form:
+                apply(.formSettled(sessionID: form.sessionID, formID: form.id), from: serverID)
+            case .page, .later:
+                apply(.pageSettled(sessionID: form.sessionID, pageID: form.id), from: serverID)
+            case .lead:
+                if let info = try? await client.session(id: form.sessionID), clients[serverID] === client {
+                    apply(.sessionsListed([info]), from: serverID)
+                }
+            case .reply:
+                apply(.replySettled(sessionID: form.sessionID, replyID: form.id), from: serverID)
+            }
         }
     }
 
@@ -1322,6 +1390,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let directory: String
         var sessionID: String?
         let action: Action
+        var question: PendingForm?
 
         var isNew: Bool {
             if case .start = action { return true }
@@ -1331,7 +1400,23 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     func compose(to id: String) {
         guard !presenting, draft == nil, let session = state.sessions[id], let serverID = serverID(forSession: id) else { return }
+        if let form = state.question(for: id) {
+            editAnswer(form)
+            return
+        }
         draft = PromptDraft(title: session.title, serverID: serverID, directory: session.directory, sessionID: id, action: .message(id))
+        closeFocus()
+        _ = host?.shelf.open(revealing: Self.widgetID)
+    }
+
+    func editAnswer(_ form: PendingForm) {
+        guard !presenting, let current = state.current(form), let route = places.destination(for: current) else { return }
+        guard current.canAnswer else { openSession(form.sessionID); return }
+        if draft == nil {
+            answers = .initial(for: current)
+            draft = PromptDraft(title: current.title, serverID: route.serverID, directory: route.directory ?? "",
+                                sessionID: current.sessionID, action: .form(current.requestID), question: current)
+        }
         closeFocus()
         _ = host?.shelf.open(revealing: Self.widgetID)
     }
@@ -1347,9 +1432,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if let draft, actions[draft.action] == .failed { actions[draft.action] = nil }
         draft = nil
         draftText = ""
+        answers = QuestionAnswers()
     }
 
     func submitDraft() {
+        if let question = draft?.question {
+            answer(question, with: answers)
+            return
+        }
         let words = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !presenting, let draft, !words.isEmpty else { return }
         deliver(draft, text: words, fromEditor: true)
@@ -1374,13 +1464,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     func send(_ text: String, to id: String, files: [URL] = [], closing hud: String? = nil, replyingTo end: Date? = nil) {
         guard actions[.undo(id)] != .sending, actions[.restore(id)] != .sending else { return }
         if let end {
-            guard state.activity[id]?.endedAt == end, actions[.message(id)] != .sent else { return }
+            guard state.activity[id]?.endedAt == end, state.question(for: id) == nil, actions[.message(id)] != .sent else { return }
             if let hud, resultHUDs[hud] != ResultTarget(id: id, end: end) { return }
         }
         let queue = state.activity[id]?.isBusy == true
         let directory = state.sessions[id]?.directory
         perform(.message(id), on: serverID(forSession: id), closing: hud, success: queue ? .queued : .sent) { [self] client, _ in
-            if let end, state.activity[id]?.endedAt != end { throw OpenChamberError.silent }
+            if let end, state.activity[id]?.endedAt != end || state.question(for: id) != nil { throw OpenChamberError.silent }
             try await client.prompt(sessionID: id, text: text, files: files, queue: queue, directory: directory)
         }
     }
@@ -1906,10 +1996,52 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     // MARK: Presenting
 
+    /// A waiting page can arrive before its tool event. Prefer that event; a
+    /// reconnect may need a history read to tell the page from a secret.
+    private func resolvePages(in merged: inout ActivityState) {
+        let pages = merged.pages + merged.laterPages
+        guard !pages.isEmpty || !pageLookups.isEmpty || !pageDetails.isEmpty else { return }
+        let pending = Set(pages.map(\.requestID))
+        for key in pageLookups.keys where !pending.contains(key) {
+            pageLookups.removeValue(forKey: key)?.cancel()
+        }
+        pageDetails = pageDetails.filter { pending.contains($0.key) }
+        for page in pages {
+            if page.id.hasPrefix("workflow:") {
+                pageDetails[page.requestID] = merged.details(for: page)
+                continue
+            }
+            if let detail = merged.details(for: page) {
+                pageDetails[page.requestID] = detail
+                pageLookups.removeValue(forKey: page.requestID)?.cancel()
+                continue
+            }
+            guard pageDetails[page.requestID] == nil, pageLookups[page.requestID] == nil,
+                  let route = places.destination(for: page), let client = clients[route.serverID] else { continue }
+            pageLookups[page.requestID] = Task { [weak self] in
+                var request = page
+                request.directory = route.directory
+                var detail = try? await client.renderedPage(request)
+                if detail == nil {
+                    try? await Task.sleep(for: .seconds(3))
+                    guard !Task.isCancelled else { return }
+                    detail = try? await client.renderedPage(request)
+                }
+                guard let self, !Task.isCancelled else { return }
+                pageLookups[page.requestID] = nil
+                if clients[route.serverID] === client { pageDetails[page.requestID] = detail ?? page }
+                publish()
+            }
+        }
+        merged.pages = merged.pages.map { pageDetails[$0.requestID] ?? $0 }
+        merged.laterPages = merged.laterPages.map { pageDetails[$0.requestID] ?? $0 }
+    }
+
     /// Merges the servers, recomputes the phase and pushes it to the notch and
     /// the lock screen. Cheap to call often: the host diffs before it redraws.
     private func publish(now: Date = Date()) {
-        let merged = ActivityState.merged(servers.compactMap { serverStates[$0.id]?.activity })
+        var merged = ActivityState.merged(servers.compactMap { serverStates[$0.id]?.activity })
+        resolvePages(in: &merged)
         if merged != state {
             // Invalidate actions even when only a reconnect snapshot revealed the next turn.
             for (hud, target) in resultHUDs where merged.activity[target.id]?.endedAt != target.end {
@@ -1923,6 +2055,8 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             requestSince = requestSince.filter { ids.contains($0.key) }
             for id in ids where requestSince[id] == nil { requestSince[id] = now }
             state = merged
+            if let draft, let question = draft.question, actions[draft.action] != .sending,
+               state.current(question)?.fields != question.fields { cancelDraft() }
         }
         announceNewPermissions()
         announceNewForms()
@@ -2046,7 +2180,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let open: @MainActor () -> Void = { [weak self] in self?.openSession(id) }
         // Whether a card may show; what the turn changed is counted either way.
         let showsCard = quietUntil == nil && !openChamberIsInFront && session.ownerID == nil
-        let last = state.activity[id]?.lastText
+        let last = state.activity[id]?.replyForm?.title ?? state.activity[id]?.lastText
         if quietUntil == nil, awayWatcher?.awaySince != nil, recapsAway, session.ownerID == nil {
             noteWhileAway(id, title: session.title, failed: outcome == .failed, text: outcome == .failed ? error : last, directory: session.directory)
         }
@@ -2071,7 +2205,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             return
         }
 
-        let carded = showsCard && showsDoneCards
+        let carded = showsCard && showsDoneCards && state.activity[id]?.replyForm == nil
         let now = Date()
         if carded { recentTurnEnds = recentTurnEnds.filter { now.timeIntervalSince($0) < 5 } + [now] }
         let others = recentTurnEnds.count - 1
@@ -2149,55 +2283,51 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    /// A card for each new question, up until it is answered. Forms can hold
-    /// any number of fields, and pages, secrets and a lead's questions are
-    /// drawn by OpenChamber, so all but a one-pick form are answered there.
+    /// A card for each new question, up until it is answered.
     private func announceNewForms() {
-        let asks = state.forms + state.pages + state.leadQuestions
-        let current = Set(asks.map(\.id))
+        let asks = state.questions
+        let current = Set(asks.map(\.requestID))
         for gone in announcedForms.subtracting(current) { host?.hud.dismiss(id: formHUDID(gone)) }
         announcedForms.formIntersection(current)
 
         guard showsQuestionCards, let host else { return }
-        for form in asks where !announcedForms.contains(form.id) {
-            announcedForms.insert(form.id)
+        for form in asks where !announcedForms.contains(form.requestID) && pageLookups[form.requestID] == nil {
+            if form.id.hasPrefix("workflow:") && form.workflowID == nil { continue }
+            announcedForms.insert(form.requestID)
             guard !openChamberIsInFront else { continue }
             let session = state.sessions[form.sessionID]
             let meta = ([form.moreQuestions > 0 ? "+\(form.moreQuestions) more" : nil, session?.project, serverLabel(forSession: form.sessionID)])
                 .compactMap { $0 }.joined(separator: " · ")
             _ = host.hud.present(DropletHUDRequest(
-                id: formHUDID(form.id), duration: nil, priority: .high,
+                id: formHUDID(form.requestID), duration: nil, priority: .high,
                 accessibilityLabel: "\(session?.title ?? "A session") asks a question", isExpanded: true, expandedContentHeight: 104
             ) {
                 NoticeStrip(motion: .waiting, symbol: "questionmark.bubble.fill", label: "Question", tint: .orange)
             } expanded: { [weak self] in
                 self.map { droplet in NoticeCard(
-                    droplet: droplet, action: .form(form.id),
+                    droplet: droplet, action: .form(form.requestID),
                     provider: session?.providerID ?? "", symbol: "questionmark", tint: .orange,
                     title: session?.title ?? "A session", status: "Asks", meta: meta, detail: form.title, style: .question,
-                    actions: Self.answers(to: form,
-                                          pick: { self?.answer(form, with: $0) },
-                                          openChamber: { self?.openSession(form.sessionID) }),
+                    actions: droplet.answerActions(for: form),
                     onOpen: { self?.openSession(form.sessionID) }
                 ) }
             })
         }
     }
 
-    /// A one-pick form's options as buttons, up to three, the recommended one
-    /// in accent; more options or an answer of one's own go to OpenChamber.
-    static func answers(
-        to form: PendingForm,
-        pick: @escaping @MainActor (FormChoice.Option) -> Void,
-        openChamber: @escaping @MainActor () -> Void
-    ) -> [NoticeAction] {
-        guard let choice = form.choice else { return [NoticeAction(title: "Answer in OpenChamber", role: .accent, run: openChamber)] }
+    func answerActions(for form: PendingForm) -> [NoticeAction] {
+        let edit: @MainActor () -> Void = { [weak self] in self?.editAnswer(form) }
+        guard let choice = form.choice, form.context == nil else {
+            return [NoticeAction(title: form.canAnswer ? "Answer…" : "Answer in OpenChamber", role: .accent, run: edit)]
+        }
         let shown = choice.options.prefix(3)
         var actions = shown.map { option in
-            NoticeAction(title: option.label, role: option.recommended ? .accent : .quiet) { pick(option) }
+            NoticeAction(title: option.label, role: option.recommended ? .accent : .quiet) { [weak self] in
+                self?.answer(form, with: QuestionAnswers(picks: [choice.key: [option.value]]))
+            }
         }
-        if choice.custom || choice.options.count > shown.count {
-            actions.append(NoticeAction(title: "Other…", role: .quiet, run: openChamber))
+        if form.isPage || form.acceptsNote(for: choice) || choice.custom || choice.options.count > shown.count || choice.options.contains(where: { $0.detail != nil }) {
+            actions.append(NoticeAction(title: "More…", role: .quiet, run: edit))
         }
         return actions
     }
@@ -2678,7 +2808,7 @@ extension OpenchamberDroplet: SettingsPaneProviding {
 private extension OpenchamberDroplet {
     /// What the harness shows: no network, This Mac and a machine of its hub,
     /// one of everything. `OPENCHAMBER_SAMPLE` takes words for other states:
-    /// `idle` (nothing runs), `quiet` (nothing asks), `long` (a long machine
+    /// `idle` (nothing runs), `quiet` (nothing asks), `answer` (question editor), `long` (a long machine
     /// name), `usage` (the Usage page), and how the hub sees the machine:
     /// `unreachable`, `refused`, `needs_update`, `checking` or `stale`.
     func loadSample() {
@@ -2787,6 +2917,17 @@ private extension OpenchamberDroplet {
         ]).map { [pull.key: $0] } ?? [:]
         scheduledSessions = ["w1": "Nightly dependency check"]
         focusedSessionID = "s1"
+        if flags.contains("answer") {
+            let field = FormChoice(key: "target", options: [
+                .init(value: "local", label: "This Mac", recommended: true),
+                .init(value: "remote", label: flags.contains("long") ? "Remote build server, second floor" : "Devbox", recommended: false),
+            ], custom: true, title: "Where should I run the tests?")
+            let form = PendingForm(id: "test", sessionID: "s2", title: field.title, fields: [field])
+            serverStates[mac.id]?.activity.apply(.formCreated(form))
+            draft = PromptDraft(title: form.title, serverID: mac.id, directory: "", sessionID: "s2",
+                                action: .form(form.requestID), question: form)
+            answers.toggle(field.options[0], in: field)
+        }
         publish(now: now)
     }
 }

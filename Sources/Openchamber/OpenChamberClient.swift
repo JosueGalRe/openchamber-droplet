@@ -15,6 +15,7 @@ enum OpenChamberError: Error, Equatable, LocalizedError {
     case unauthorized
     case http(Int)
     case invalidResponse
+    case questionChanged
     case silent
 
     var errorDescription: String? {
@@ -22,6 +23,7 @@ enum OpenChamberError: Error, Equatable, LocalizedError {
         case .unauthorized: return "OpenChamber rejected the token OpenChamber Desktop has for this server."
         case let .http(status): return "OpenChamber answered \(status)."
         case .invalidResponse: return "OpenChamber sent something this droplet cannot read."
+        case .questionChanged: return "This question is no longer pending."
         case .silent: return "OpenChamber's event stream went silent, not even a heartbeat."
         }
     }
@@ -115,6 +117,7 @@ enum UIEvent: Equatable, Sendable {
     /// `status` is `running`, `queued`, `sent` or `error`.
     case scheduledTaskRan(projectID: String, taskID: String, status: String, sessionID: String?)
     case pulls([PullStatus])
+    case laterPages(sessionID: String, pages: [PendingForm])
 
     init?(sseData: String) {
         guard let object = try? JSONSerialization.jsonObject(with: Data(sseData.utf8)) as? [String: Any],
@@ -129,6 +132,9 @@ enum UIEvent: Equatable, Sendable {
             self = .scheduledTaskRan(projectID: project, taskID: task, status: status, sessionID: properties["sessionId"] as? String)
         case "openchamber:tracked-items.changed":
             self = .pulls((properties["states"] as? [[String: Any]] ?? []).compactMap(PullStatus.init))
+        case "openchamber:render-later.updated":
+            guard let id = properties["sessionID"] as? String, let rows = properties["pages"] as? [[String: Any]] else { return nil }
+            self = .laterPages(sessionID: id, pages: PendingForm.laterPages(rows).filter { $0.sessionID == id })
         default:
             return nil
         }
@@ -635,14 +641,18 @@ actor OpenChamberClient {
         return (id, text)
     }
 
-    /// The session's latest turn from one page of its history. A page holds
-    /// every message of a turn with its tools' output, so a long turn's prompt
-    /// is asked for on its own.
-    func turn(sessionID: String, directory: String?) async throws -> RecoveredTurn {
+    private func recentMessages(sessionID: String, directory: String?) async throws -> [[String: Any]] {
         let body = try await json("GET", "api/session/\(sessionID.urlPathEncoded)/message",
                                   query: [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "order", value: "desc")],
                                   directory: directory)
-        var turn = ActivityWire.turn(from: (body as? [String: Any])?["data"] as? [[String: Any]] ?? [])
+        guard let messages = (body as? [String: Any])?["data"] as? [[String: Any]] else { throw OpenChamberError.invalidResponse }
+        return messages
+    }
+
+    /// A long turn's prompt may be beyond the first page of messages.
+    func turn(sessionID: String, directory: String?) async throws -> RecoveredTurn {
+        let messages = try await recentMessages(sessionID: sessionID, directory: directory)
+        var turn = ActivityWire.turn(from: messages, sessionID: sessionID)
         if turn.promptID == nil, let (id, text) = try await lastPrompt(sessionID: sessionID, directory: directory) {
             turn.promptID = id
             turn.prompt = text
@@ -663,14 +673,59 @@ actor OpenChamberClient {
         return ((body?["data"] as? [String: Any])?["branch"] as? [String: Any])?["current"] as? String
     }
 
-    /// Answers a one-pick form with the chosen option's value.
-    func answer(_ form: PendingForm, key: String, value: String) async throws {
-        _ = try await json(
-            "POST",
-            "api/session/\(form.sessionID.urlPathEncoded)/form/\(form.id.urlPathEncoded)/reply",
-            directory: form.directory,
-            body: ["answer": [key: value]]
-        )
+    func laterPages() async throws -> [PendingForm] {
+        let body = try await json("GET", "api/openchamber/render/later") as? [String: Any]
+        guard let rows = body?["pages"] as? [[String: Any]] else { throw OpenChamberError.invalidResponse }
+        return PendingForm.laterPages(rows)
+    }
+
+    func renderedPage(_ page: PendingForm) async throws -> PendingForm? {
+        try await page.rendered(in: recentMessages(sessionID: page.sessionID, directory: page.directory))
+    }
+
+    func answer(_ form: PendingForm, with answers: QuestionAnswers) async throws {
+        guard form.canAnswer, answers.ready(for: form) else { throw OpenChamberError.invalidResponse }
+        let path = "api/session/\(form.sessionID.urlPathEncoded)"
+        switch form.source {
+        case .form:
+            _ = try await json("POST", "\(path)/form/\(form.id.urlPathEncoded)/reply", directory: form.directory,
+                               body: ["answer": answers.formValues(form)])
+        case .page, .later:
+            if let runID = form.workflowID, let field = form.fields.first {
+                _ = try await json("POST", "api/openchamber/workflows/\(runID.urlPathEncoded)/answer",
+                                   directory: form.directory, body: answers.workflowBody(field))
+            } else {
+                _ = try await json("POST", "api/openchamber/render/answer", directory: form.directory, body: answers.pageBody(form))
+            }
+        case .reply, .lead:
+            if form.source == .lead {
+                guard let current = try await session(id: form.sessionID)?.links.question,
+                      current.id == form.id, current.fields == form.fields else { throw OpenChamberError.questionChanged }
+            } else {
+                // Unlike a form reply, a synthetic input would resume even a newer turn.
+                let messages = try await recentMessages(sessionID: form.sessionID, directory: form.directory)
+                guard ActivityWire.turn(from: messages, sessionID: form.sessionID).replyForm?.id == form.id else {
+                    throw OpenChamberError.questionChanged
+                }
+            }
+            let keys = form.fields.compactMap { field -> String? in
+                guard let at = field.leadRevision, !answers.values(for: field).isEmpty else { return nil }
+                return "\(field.key)@\(at)"
+            }
+            func record(_ change: String) async throws {
+                guard !keys.isEmpty else { return }
+                let input: [String: Any] = ["sessionId": form.sessionID, change: keys]
+                _ = try await json("POST", "api/openchamber/control", directory: form.directory,
+                                   body: ["action": "lead.answer", "input": input])
+            }
+            try await record("add")
+            do {
+                _ = try await json("POST", "\(path)/synthetic", directory: form.directory, body: answers.syntheticBody(form))
+            } catch {
+                try? await record("remove")
+                throw error
+            }
+        }
     }
 
     /// Sends the session a message. `queue` waits for a running turn to end

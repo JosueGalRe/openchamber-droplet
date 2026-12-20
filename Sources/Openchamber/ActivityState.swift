@@ -68,6 +68,7 @@ struct ToolCall: Equatable, Sendable {
     var mark: ToolMark
     /// The same in full, for the hover card: the path, every line of the command, the URL.
     var detail: String? = nil
+    var page: PendingForm?
 }
 
 /// A session's latest turn from its message history, as far back as one page reaches.
@@ -77,6 +78,7 @@ struct RecoveredTurn: Equatable, Sendable {
     /// Oldest first.
     var calls: [ToolCall] = []
     var lastText: String?
+    var replyForm: PendingForm?
 }
 
 struct Retry: Equatable, Sendable {
@@ -97,6 +99,7 @@ struct SessionActivity: Equatable, Sendable {
     var endedAt: Date? { failedAt ?? finishedAt }
     /// The assistant's latest finished block of text in this turn.
     var lastText: String?
+    var replyForm: PendingForm?
     /// Tool calls in this turn, all of them; `calls` keeps only the last few.
     var steps = 0
     /// The block of text the agent is writing now, as far as it got.
@@ -142,6 +145,7 @@ struct SessionActivity: Equatable, Sendable {
         failedAt = nil
         failureMessage = nil
         lastText = nil
+        replyForm = nil
         promptID = nil
         prompt = nil
         calls = []
@@ -256,6 +260,11 @@ struct PendingPermission: Equatable, Identifiable, Sendable {
 }
 
 struct PendingForm: Equatable, Identifiable, Sendable {
+    enum Source: Equatable, Sendable {
+        case form, page, later, lead
+        case reply(messageID: String, block: String)
+    }
+
     let id: String
     let sessionID: String
     /// What it asks: the first question, not the form's header.
@@ -263,8 +272,18 @@ struct PendingForm: Equatable, Identifiable, Sendable {
     var directory: String?
     /// Questions after the first, answered in the same form.
     var moreQuestions = 0
-    /// Set when the whole form is one pick from a list, which a card can answer.
-    var choice: FormChoice? = nil
+    var source: Source = .form
+    var fields: [FormChoice] = []
+    var context: String?
+    var workflowID: String?
+
+    var requestID: String { "\(sessionID):\(id)" }
+
+    /// Only offer a one-click answer when it is the whole decision.
+    var choice: FormChoice? {
+        guard fields.count == 1, let field = fields.first, !field.multiple, !field.options.isEmpty else { return nil }
+        return field
+    }
 }
 
 /// A request waiting on the user: one per session and id, whatever else changed.
@@ -318,21 +337,38 @@ enum PendingRequest: Identifiable, Equatable {
     }
 }
 
-/// A form that is a single pick from a list of options.
+/// One question in a form, page or lead digest.
 struct FormChoice: Equatable, Sendable {
     struct Option: Equatable, Sendable {
         let value: String
         /// Without the agent's "(recommended)" marker.
         let label: String
         let recommended: Bool
+        var detail: String?
+        var buttonValue: String?
     }
 
     /// The field the answer goes under.
     let key: String
     /// The recommended option first.
-    let options: [Option]
+    var options: [Option]
     /// Whether the form also takes an answer of the user's own.
     let custom: Bool
+    var title = ""
+    var multiple = false
+    var boolean = false
+    var number: Number?
+    struct Number: Equatable, Sendable {
+        let integer: Bool
+        let minimum: Double?
+        let maximum: Double?
+    }
+    var buttons = false
+    var required = false
+    var minimum = 0
+    var maximum: Int?
+    var leadRevision: Int?
+    var initial: [String] = []
 }
 
 enum ExecutionOutcome: String, Equatable, Sendable {
@@ -350,9 +386,10 @@ enum ActivityEvent: Equatable, Sendable {
     case executionEnded(sessionID: String, outcome: ExecutionOutcome, at: Date, error: String? = nil)
     case retryScheduled(sessionID: String, attempt: Int, at: Date, scheduled: Date)
     case toolStarted(sessionID: String, callID: String, name: String)
-    case toolCalled(sessionID: String, callID: String, name: String?, target: String?, detail: String? = nil)
+    case toolCalled(sessionID: String, callID: String, name: String?, target: String?, detail: String? = nil, page: PendingForm? = nil)
     case toolFinished(sessionID: String, callID: String, succeeded: Bool)
-    case textEnded(sessionID: String, text: String)
+    case textEnded(sessionID: String, text: String, messageID: String? = nil)
+    case replySettled(sessionID: String, replyID: String)
     /// A new block of text begins; the deltas that follow are its words.
     case textStarted(sessionID: String)
     case textStreamed(sessionID: String, delta: String)
@@ -412,7 +449,7 @@ struct LimitFailover: Equatable, Sendable {
 
 struct WorkflowRun: Equatable, Sendable {
     enum State: String, Sendable {
-        case awaitingApproval = "awaiting-approval", running, completed, failed, stopped, declined
+        case awaitingApproval = "awaiting-approval", running, waiting, completed, failed, stopped, declined
     }
 
     let id: String
@@ -430,7 +467,8 @@ struct WorkflowRun: Equatable, Sendable {
     /// The project it was started from, as the server that runs it names it.
     var directory: String? = nil
 
-    var isActive: Bool { state == .awaitingApproval || state == .running }
+    var questions: [PendingForm] = []
+    var isActive: Bool { state == .awaitingApproval || state == .running || state == .waiting }
 }
 
 extension ActivityEvent {
@@ -438,8 +476,8 @@ extension ActivityEvent {
     var sessionID: String? {
         switch self {
         case let .executionStarted(id, _), let .executionEnded(id, _, _, _), let .retryScheduled(id, _, _, _),
-             let .toolStarted(id, _, _), let .toolCalled(id, _, _, _, _), let .toolFinished(id, _, _),
-             let .textEnded(id, _), let .textStarted(id), let .textStreamed(id, _), let .stepEnded(id, _),
+             let .toolStarted(id, _, _), let .toolCalled(id, _, _, _, _, _), let .toolFinished(id, _, _),
+             let .textEnded(id, _, _), let .replySettled(id, _), let .textStarted(id), let .textStreamed(id, _), let .stepEnded(id, _),
              let .compaction(id, _), let .promptQueued(id, _, _), let .promptDelivered(id, _, _), let .permissionSettled(id, _),
              let .reasoningStarted(id), let .reasoningStreamed(id, _), let .reasoningEnded(id, _),
              let .formSettled(id, _), let .pageSettled(id, _), let .statusChanged(id, _, _), let .sessionDeleted(id), let .heard(id),
@@ -493,10 +531,9 @@ struct ActivityState: Equatable, Sendable {
     /// Oldest first: "approve the oldest" acts on `permissions.first`.
     var permissions: [PendingPermission] = []
     var forms: [PendingForm] = []
-    /// Pages and secret cards an agent shows in OpenChamber and waits on
-    /// (`openchamber_render` with `awaitAnswer`, `openchamber_secret`): only
-    /// OpenChamber can answer them, so they never carry a choice.
+    /// Waiting pages include secret cards. Only a matching render call can supply fields.
     var pages: [PendingForm] = []
+    var laterPages: [PendingForm] = []
     /// The git branch each project is on, by directory.
     var branches: [String: String] = [:]
     /// Each project's name, by id, from `GET /api/project`.
@@ -512,13 +549,13 @@ struct ActivityState: Equatable, Sendable {
     /// How long a failure keeps the notch before it stands down on its own.
     static let failureTTL: TimeInterval = 10 * 60
 
-    var pendingCount: Int { permissions.count + forms.count + pages.count + workflowsAwaitingApproval.count + leadQuestions.count }
+    var pendingCount: Int { permissions.count + questions.count + workflowsAwaitingApproval.count }
 
     var requests: [PendingRequest] {
         permissions.map(PendingRequest.permission)
             + (forms + pages).map(PendingRequest.question)
             + workflowsAwaitingApproval.map(PendingRequest.workflow)
-            + leadQuestions.map(PendingRequest.question)
+            + otherQuestions.map(PendingRequest.question)
     }
 
     /// Sessions that cannot go on without you, permissions first, each once.
@@ -528,17 +565,46 @@ struct ActivityState: Equatable, Sendable {
             + workflowsAwaitingApproval.compactMap(\.parentSessionID)).filter { seen.insert($0).inserted }
     }
 
-    /// Sessions waiting on you: the blocked ones, then the leads with a
-    /// question, which go on with the rest of their work.
+    /// Blocked sessions first, then questions that allow work to continue.
     var waitingSessionIDs: [String] {
-        let blocked = blockedSessionIDs
-        return blocked + leadQuestions.map(\.sessionID).filter { !blocked.contains($0) }
+        var seen = Set<String>()
+        return (blockedSessionIDs + otherQuestions.map(\.sessionID)).filter { seen.insert($0).inserted }
     }
 
     /// What each lead asks. A subagent copies its lead's metadata, so a
     /// session with a parent is never one.
     var leadQuestions: [PendingForm] {
         sessions.values.filter { $0.parentID == nil && !$0.isArchived }.compactMap(\.links.question).sorted { $0.id < $1.id }
+    }
+
+    /// A chat card can be answered once the turn finishes. A child reports to its owner.
+    private var otherQuestions: [PendingForm] {
+        let replies = activity.compactMap { id, turn -> PendingForm? in
+            guard turn.finishedAt != nil, sessions[id]?.ownerID == nil, sessions[id]?.isArchived != true else { return nil }
+            return turn.replyForm
+        }
+        return replies.sorted { $0.id < $1.id } + leadQuestions + laterPages
+    }
+
+    var questions: [PendingForm] { forms + pages + otherQuestions }
+
+    func question(for id: String) -> PendingForm? {
+        questions.first { $0.sessionID == id }
+    }
+
+    func details(for page: PendingForm) -> PendingForm? {
+        if page.id.hasPrefix("workflow:") {
+            return workflows.values.lazy.compactMap { $0.questions.matching(page) }.first
+        }
+        let call = activity[page.sessionID]?.calls.first { $0.id == page.id }
+        guard var detail = call?.page, detail.source == page.source else { return nil }
+        detail.directory = page.directory
+        if detail.title.isEmpty { detail.title = page.title }
+        return detail
+    }
+
+    func current(_ form: PendingForm) -> PendingForm? {
+        questions.first { $0.source == form.source && $0.id == form.id && $0.sessionID == form.sessionID }
     }
 
     /// What needs you first, then the rest of what is running.
@@ -591,6 +657,7 @@ struct ActivityState: Equatable, Sendable {
             result.permissions += state.permissions
             result.forms += state.forms
             result.pages += state.pages
+            result.laterPages += state.laterPages
             result.branches.merge(state.branches) { current, _ in current }
             result.heldReasons.merge(state.heldReasons) { current, _ in current }
             result.workflows.merge(state.workflows) { current, _ in current }
@@ -634,7 +701,8 @@ struct ActivityState: Equatable, Sendable {
             .union(permissions.map(\.sessionID))
             .union(forms.map(\.sessionID))
             .union(pages.map(\.sessionID))
-        return referenced.subtracting(sessions.keys)
+            .union(laterPages.map(\.sessionID))
+        return referenced.subtracting(sessions.keys).filter { !$0.hasPrefix("workflow-run:") }
     }
 
     func phase(at now: Date) -> ActivityPhase {
@@ -671,6 +739,7 @@ struct ActivityState: Equatable, Sendable {
             self.permissions = self.permissions.reread(permissions, complete: complete)
             self.forms = self.forms.reread(forms, complete: complete)
             self.pages = self.pages.reread(pages, complete: complete)
+            restorePanelQuestions()
             let pending = Set(self.permissions.map(\.id))
             heldReasons = heldReasons.filter { pending.contains($0.key) }
             for permission in permissions { heldReasons[permission.id] = permission.heldReason ?? heldReasons[permission.id] }
@@ -684,9 +753,11 @@ struct ActivityState: Equatable, Sendable {
         case let .workflowChanged(run):
             // Only runs still going stay; the droplet reads the end from the event.
             workflows[run.id] = run.isActive ? run : nil
+            if run.parentSessionID == nil { restorePanelQuestions() }
 
         case let .workflowsListed(runs):
             workflows = Dictionary(runs.filter(\.isActive).map { ($0.id, $0) }) { _, latest in latest }
+            restorePanelQuestions()
 
         case let .sessionsListed(list):
             for var info in list {
@@ -701,6 +772,7 @@ struct ActivityState: Equatable, Sendable {
             session.retry = nil
             // A new turn: last turn's words no longer describe what it is doing.
             session.lastText = nil
+            session.replyForm = nil
             session.liveText = nil
             session.reasoning = nil
             session.compacting = false
@@ -733,9 +805,10 @@ struct ActivityState: Equatable, Sendable {
             upsertCall(sessionID: id, callID: callID) { $0.name = name }
             activity[id]?.reasoning = nil
 
-        case let .toolCalled(id, callID, name, target, detail):
+        case let .toolCalled(id, callID, name, target, detail, page):
             upsertCall(sessionID: id, callID: callID) { call in
                 if let name { call.name = name }
+                if call.name == "openchamber_render" { call.page = page }
                 if let target { call.target = target }
                 if let detail { call.detail = detail }
             }
@@ -764,9 +837,13 @@ struct ActivityState: Equatable, Sendable {
             // a rename of a session we never listed waits for the lookup.
             if sessions[change.sessionID] != nil || change.directory != nil { sessions[change.sessionID] = info }
 
-        case let .textEnded(id, text):
+        case let .textEnded(id, text, messageID):
             activity[id, default: SessionActivity()].lastText = text
+            activity[id]?.replyForm = messageID.flatMap { PendingForm.reply(in: text, sessionID: id, messageID: $0) }
             activity[id]?.liveText = nil
+
+        case let .replySettled(id, replyID):
+            if activity[id]?.replyForm?.id == replyID { activity[id]?.replyForm = nil }
 
         case let .textStarted(id):
             activity[id, default: SessionActivity()].liveText = ""
@@ -826,7 +903,7 @@ struct ActivityState: Equatable, Sendable {
             heldReasons[requestID] = nil
 
         case let .formCreated(form):
-            if let index = forms.firstIndex(where: { $0.id == form.id }) {
+            if let index = forms.firstIndex(where: { $0.id == form.id && $0.sessionID == form.sessionID }) {
                 forms[index].directory = forms[index].directory ?? form.directory
             } else {
                 forms.append(form)
@@ -836,14 +913,19 @@ struct ActivityState: Equatable, Sendable {
             forms.removeAll { $0.id == formID && $0.sessionID == sessionID }
 
         case let .pageWaiting(page):
-            guard !pages.contains(where: { $0.id == page.id }) else { return }
+            guard pages.matching(page) == nil else { return }
             pages.append(page)
 
         case let .pageSettled(sessionID, pageID):
             pages.removeAll { $0.id == pageID && $0.sessionID == sessionID }
+            laterPages.removeAll { $0.id == pageID && $0.sessionID == sessionID }
+            if sessionID.hasPrefix("workflow-run:") {
+                workflows[String(sessionID.dropFirst("workflow-run:".count))]?.questions.removeAll { $0.id == pageID }
+            }
 
         case let .pagesListed(list):
             pages = list
+            restorePanelQuestions()
 
         case let .statusChanged(id, busy, at):
             if busy {
@@ -859,6 +941,15 @@ struct ActivityState: Equatable, Sendable {
             permissions.removeAll { $0.sessionID == id }
             forms.removeAll { $0.sessionID == id }
             pages.removeAll { $0.sessionID == id }
+            laterPages.removeAll { $0.sessionID == id }
+        }
+    }
+
+    /// A panel run has no session in the pending snapshot and sends no waiting event on restore.
+    private mutating func restorePanelQuestions() {
+        pages.removeAll { $0.sessionID.hasPrefix("workflow-run:") }
+        for run in workflows.values.sorted(by: { $0.id < $1.id }) where run.parentSessionID == nil {
+            pages += run.questions
         }
     }
 
@@ -894,7 +985,10 @@ struct ActivityState: Equatable, Sendable {
         let earlier = turn.calls.filter { !heard.contains($0.id) }
         session.calls = Array((earlier + session.calls).suffix(Self.recentCallLimit))
         session.steps += earlier.count
-        if session.lastText == nil, session.liveText == nil { session.lastText = turn.lastText }
+        if session.lastText == nil, session.liveText == nil {
+            session.lastText = turn.lastText
+            session.replyForm = turn.replyForm
+        }
         if session.prompt == nil, let prompt = turn.prompt {
             session.promptID = turn.promptID
             session.prompt = prompt
@@ -1011,7 +1105,8 @@ enum ActivityWire {
         case "session.tool.called":
             guard let sessionID, let callID = data["id"] as? String else { return nil }
             let input = data["input"] as? [String: Any] ?? [:]
-            return .toolCalled(sessionID: sessionID, callID: callID, name: data["name"] as? String, target: target(of: input), detail: detail(of: input))
+            return .toolCalled(sessionID: sessionID, callID: callID, name: data["name"] as? String, target: target(of: input),
+                               detail: detail(of: input), page: PendingForm.rendered(input, sessionID: sessionID, callID: callID))
         case "session.archived", "session.unarchived":
             return sessionID.map { .sessionChanged(SessionChange(sessionID: $0, isArchived: type == "session.archived")) }
         case "session.created", "session.renamed", "session.agent.selected", "session.model.selected", "session.metadata.updated":
@@ -1031,7 +1126,7 @@ enum ActivityWire {
         case "session.text.ended":
             guard let sessionID, let text = (data["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !text.isEmpty else { return nil }
-            return .textEnded(sessionID: sessionID, text: text)
+            return .textEnded(sessionID: sessionID, text: text, messageID: data["assistantMessageID"] as? String)
         case "session.text.started":
             return sessionID.map(ActivityEvent.textStarted)
         case "session.text.delta":
@@ -1041,6 +1136,9 @@ enum ActivityWire {
             return sessionID.map { .stepEnded(sessionID: $0, contextTokens: contextTokens(of: data["tokens"])) }
         case "session.compaction.started", "session.compaction.ended", "session.compaction.failed":
             return sessionID.map { .compaction(sessionID: $0, running: type == "session.compaction.started") }
+        case "session.synthetic":
+            guard let sessionID, let reply = replyID(in: data) else { return sessionID.map(ActivityEvent.heard) }
+            return .replySettled(sessionID: sessionID, replyID: reply)
         case "session.inbox.enqueued":
             guard let sessionID, let messageID = data["inboxID"] as? String, let item = data["item"] as? [String: Any],
                   item["type"] as? String == "user", let text = (item["payload"] as? [String: Any])?["text"] as? String
@@ -1112,8 +1210,6 @@ enum ActivityWire {
         return heldReason(match.1.map(String.init))
     }
 
-    /// A page or secret card waiting for the user, as a form only OpenChamber
-    /// can answer. A secret's title is what it asks for.
     /// What OpenChamber's safety check found in a request it held
     /// (`SAFETY_KINDS` in its routing defaults), in words.
     static func heldReason(_ kind: String?) -> String {
@@ -1147,14 +1243,15 @@ enum ActivityWire {
             agentsFailed: agents.filter { $0 == "failed" }.count,
             error: run["error"] as? String,
             resultPreview: run["resultPreview"] as? String,
-            directory: (run["directory"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            directory: (run["directory"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            questions: PendingForm.workflowQuestions(run, id: id)
         )
     }
 
     static func page(id: Any?, sessionID: Any?, title: Any?, directory: String?) -> PendingForm? {
         guard let id = id as? String, let sessionID = sessionID as? String else { return nil }
         let title = (title as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "A page waits for your answer"
-        return PendingForm(id: id, sessionID: sessionID, title: title, directory: directory)
+        return PendingForm(id: id, sessionID: sessionID, title: title, directory: directory, source: .page)
     }
 
     /// One session record from `GET /api/session` or `GET /api/session/:id`.
@@ -1187,27 +1284,41 @@ enum ActivityWire {
         let lead = openchamber?["lead"] as? [String: Any]
         let answered = lead?["answered"] as? [String] ?? []
         var keys: [String] = []
-        var texts: [String] = []
+        var fields: [FormChoice] = []
         for question in (lead?["digest"] as? [String: Any])?["questions"] as? [[String: Any]] ?? [] {
             guard let id = question["id"] as? String, let at = question["at"] as? Int, !answered.contains("\(id)@\(at)"),
                   let text = [question["question"], question["title"]].compactMap({ $0 as? String }).first(where: { !$0.isEmpty }) else { continue }
             keys.append("\(id)@\(at)")
-            texts.append(text)
+            let options = (question["options"] as? [[String: Any]] ?? []).compactMap { option -> FormChoice.Option? in
+                guard let label = option["label"] as? String else { return nil }
+                return .init(value: label, label: label, recommended: label == question["recommended"] as? String,
+                             detail: option["effect"] as? String)
+            }
+            fields.append(FormChoice(key: id, options: options, custom: true, title: text, required: false, leadRevision: at))
         }
         return SessionLinks(
             ownerID: isOwned ? openchamber?["parentID"] as? String : nil,
             // Named after its questions, so another one is a new card.
-            question: texts.first.map {
-                PendingForm(id: "\(sessionID):\(keys.joined(separator: ","))", sessionID: sessionID, title: $0, moreQuestions: texts.count - 1)
+            question: fields.first.map {
+                PendingForm(id: "\(sessionID):\(keys.joined(separator: ","))", sessionID: sessionID, title: $0.title,
+                            moreQuestions: fields.count - 1, source: .lead, fields: fields)
             }
         )
     }
 
+    private static func replyID(in message: [String: Any]) -> String? {
+        guard let metadata = message["metadata"] as? [String: Any],
+              let answer = metadata["openchamberUiBlockAnswer"] as? [String: Any],
+              let messageID = answer["messageId"] as? String, let block = answer["block"] as? String else { return nil }
+        return "\(messageID):\(block)"
+    }
+
     /// `GET /api/session/:id/message?order=desc`, newest first: the latest
     /// turn back to the user message it answers, or as far as the page goes.
-    static func turn(from messages: [[String: Any]]) -> RecoveredTurn {
+    static func turn(from messages: [[String: Any]], sessionID: String) -> RecoveredTurn {
         var turn = RecoveredTurn()
         var calls: [ToolCall] = []
+        var answered = Set<String>()
         var began = false
         walk: for message in messages {
             switch message["type"] as? String {
@@ -1216,6 +1327,7 @@ enum ActivityWire {
                 turn.prompt = message["text"] as? String
                 break walk
             case "synthetic":
+                if let id = replyID(in: message) { answered.insert(id) }
                 continue
             case "assistant":
                 began = true
@@ -1223,6 +1335,10 @@ enum ActivityWire {
                     if part["type"] as? String == "text", turn.lastText == nil,
                        let text = (part["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                         turn.lastText = text
+                        if let messageID = message["id"] as? String,
+                           let reply = PendingForm.reply(in: text, sessionID: sessionID, messageID: messageID), !answered.contains(reply.id) {
+                            turn.replyForm = reply
+                        }
                     }
                     guard part["type"] as? String == "tool", let id = part["id"] as? String else { continue }
                     let state = part["state"] as? [String: Any] ?? [:]
@@ -1288,14 +1404,30 @@ enum ActivityWire {
         let ask = [fields.first?["description"], fields.first?["title"], data["title"]]
             .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
+        let choices = fields.compactMap(choice)
+        let supported = choices.count == fields.count && Set(choices.map(\.key)).count == fields.count
         return PendingForm(id: id, sessionID: sessionID, title: ask ?? "A question", directory: directory,
-                           moreQuestions: max(0, fields.count - 1), choice: choice(in: fields))
+                           moreQuestions: max(0, fields.count - 1), fields: supported ? choices : [])
     }
 
-    /// The form's one pick, when it is one text field with options and nothing else.
-    static func choice(in fields: [[String: Any]]) -> FormChoice? {
-        guard fields.count == 1, let field = fields.first, field["type"] as? String == "string",
-              let key = field["key"] as? String else { return nil }
+    static func choice(_ field: [String: Any]) -> FormChoice? {
+        guard let type = field["type"] as? String, ["string", "multiselect", "boolean", "number", "integer"].contains(type),
+              field["hidden"] as? Bool != true, field["when"] == nil || (field["when"] as? [Any])?.isEmpty == true,
+              let key = field["key"] as? String, !key.isEmpty else { return nil }
+        let title = [field["description"], field["title"]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? key
+        let required = field["required"] as? Bool ?? false
+        if type == "number" || type == "integer" {
+            let value = (field["default"] as? Int).map(String.init) ?? (field["default"] as? NSNumber)?.stringValue
+            return FormChoice(key: key, options: [], custom: true, title: title,
+                              number: .init(integer: type == "integer", minimum: field["minimum"] as? Double,
+                                            maximum: field["maximum"] as? Double), required: required, initial: [value].compactMap { $0 })
+        }
+        if type == "boolean" {
+            return FormChoice(key: key, options: [.init(value: "true", label: "Yes", recommended: false),
+                                                  .init(value: "false", label: "No", recommended: false)],
+                              custom: false, title: title, boolean: true, required: required,
+                              initial: [field["default"] as? Bool == true ? "true" : "false"])
+        }
         // OpenChamber's own marker: the agent writes it into the label.
         let marker = /\s*\(recommended\)\s*/.ignoresCase()
         let options = (field["options"] as? [[String: Any]] ?? []).compactMap { option -> FormChoice.Option? in
@@ -1304,12 +1436,15 @@ enum ActivityWire {
             return FormChoice.Option(
                 value: value,
                 label: label.replacing(marker, with: " ").trimmingCharacters(in: .whitespaces),
-                recommended: label.contains(marker)
+                recommended: label.contains(marker), detail: option["description"] as? String
             )
         }
-        guard !options.isEmpty else { return nil }
+        guard type == "string" || !options.isEmpty, Set(options.map(\.value)).count == options.count else { return nil }
         return FormChoice(key: key, options: options.filter(\.recommended) + options.filter { !$0.recommended },
-                          custom: field["custom"] as? Bool ?? false)
+                          custom: options.isEmpty || field["custom"] as? Bool == true, title: title,
+                          multiple: type == "multiselect", required: required,
+                          minimum: field["minItems"] as? Int ?? 0, maximum: field["maxItems"] as? Int,
+                          initial: FormChoice.initialValues(field["default"]))
     }
 
     /// The part of a tool's input worth a glance: a file name, a command, a host.

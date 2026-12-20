@@ -355,7 +355,11 @@ struct OpenchamberWidget: View {
     @State private var showingRecent = false
 
     var body: some View {
-        if let draft = droplet.draft {
+        if let question = droplet.draft?.question {
+            QuestionEditor(droplet: droplet, form: question, context: context)
+                .id(question.requestID)
+                .transition(DroppyTransition.element)
+        } else if let draft = droplet.draft {
             QuickPrompt(droplet: droplet, draft: draft, context: context)
                 .transition(DroppyTransition.element)
         } else {
@@ -527,11 +531,151 @@ private struct WidgetHeader<Trailing: View>: View {
     }
 }
 
+private struct QuestionEditor: View {
+    @ObservedObject var droplet: OpenchamberDroplet
+    let form: PendingForm
+    let context: ShelfWidgetContext
+
+    var body: some View {
+        let status = droplet.actions[.form(form.requestID)]
+        let sending = status == .sending
+        let ready = droplet.answers.ready(for: form)
+        let tooLong = !ready && droplet.answers.tooLong(for: form)
+        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
+            WidgetHeader(status: HeaderStatus(symbol: "questionmark.bubble", title: "Answer"), wrap: context.notchWrap) {
+                Button { droplet.openSession(form.sessionID) } label: { Image(systemName: "arrow.up.right") }
+                    .accessibilityLabel("Open in OpenChamber")
+                Button { droplet.cancelDraft() } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("Discard answer")
+                    .disabled(sending)
+            }
+            .buttonStyle(DroppyWashCircleButtonStyle(diameter: DroppyWashSize.row, usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+            if droplet.presenting {
+                HiddenWhilePresenting()
+                Spacer(minLength: 0)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DroppySpacing.sm) {
+                        if form.fields.isEmpty { title(form.title) }
+                        if let context = form.context {
+                            Text(Formatting.inlineMarkdown(context)).foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+                        }
+                        ForEach(form.fields, id: \.key) { field in
+                            title(field.title + (field.required && form.fields.count > 1 ? " *" : ""))
+                            ForEach(field.options, id: \.value) { option in
+                                optionButton(option, field: field)
+                            }
+                            if field.custom {
+                                TextField(field.options.isEmpty ? "Your answer" : field.buttons || form.source == .lead ? "Add a note" : "Your own answer",
+                                          text: Binding(get: { droplet.answers.text[field.key] ?? "" }, set: { value in
+                                    droplet.answers.text[field.key] = value
+                                    if !value.isEmpty, !field.multiple, !field.buttons, form.source != .lead {
+                                        droplet.answers.picks[field.key] = nil
+                                    }
+                                }), axis: .vertical)
+                                .modifier(AnswerInput(droplet: droplet, context: context, autofocus: form.fields.count == 1 && field.options.isEmpty))
+                            } else if form.acceptsNote(for: field), form.fields.count > 1 || !form.isPage {
+                                TextField("Note for this question", text: Binding(get: { droplet.answers.notes[field.key] ?? "" },
+                                          set: { droplet.answers.notes[field.key] = $0 }), axis: .vertical)
+                                    .modifier(AnswerInput(droplet: droplet, context: context))
+                            }
+                        }
+                        if form.isPage {
+                            let freeText = form.workflowID != nil && form.fields.first?.options.isEmpty == true
+                            TextField(freeText ? "Your answer" : "Add a note", text: $droplet.answers.note, axis: .vertical)
+                                .modifier(AnswerInput(droplet: droplet, context: context, autofocus: freeText || form.fields.isEmpty))
+                        }
+                    }
+                    .font(.system(size: 12))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(sending)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                HStack(spacing: DroppySpacing.sm) {
+                    Text(verbatim: tooLong ? "Answer too long" : status == .failed ? "Failed" : droplet.state.sessions[form.sessionID]?.title ?? "")
+                        .font(.system(size: 12)).lineLimit(1)
+                        .foregroundStyle(tooLong || status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
+                    Spacer(minLength: 0)
+                    Button(sending ? "Sending…" : status == .failed ? "Retry" : "Send") { droplet.submitDraft() }
+                        .buttonStyle(DroppyWashPillButtonStyle(height: DroppyWashSize.row, tone: .accent(.orange),
+                                                              usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                        .disabled(sending || !ready)
+                }
+            }
+        }
+        .padding(context.contentInsets)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(!context.isShelfTransitioning)
+        .onExitCommand { if !sending { droplet.cancelDraft() } }
+        .onAppear { if !context.isPreview { droplet.holdShelfOpen(true) } }
+        .onDisappear { if !context.isPreview { droplet.holdShelfOpen(false) } }
+    }
+
+    private func title(_ text: String) -> some View {
+        Text(Formatting.inlineMarkdown(text)).font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+    }
+
+    private func optionButton(_ option: FormChoice.Option, field: FormChoice) -> some View {
+        let picked = droplet.answers.picks[field.key]?.contains(option.value) == true
+        return Button { droplet.answers.toggle(option, in: field) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: DroppySpacing.xsm) {
+                Image(systemName: field.multiple ? (picked ? "checkmark.square.fill" : "square") : (picked ? "largecircle.fill.circle" : "circle"))
+                    .foregroundStyle(picked ? Color.orange : AdaptiveColors.notchSurfaceSecondaryText)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: option.label).foregroundStyle(option.recommended ? Color.orange : AdaptiveColors.notchSurfacePrimaryText)
+                    if let detail = option.detail {
+                        Text(verbatim: detail).foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(picked ? .isSelected : [])
+    }
+}
+
+private struct AnswerInput: ViewModifier {
+    let droplet: OpenchamberDroplet
+    let context: ShelfWidgetContext
+    var autofocus = false
+
+    func body(content: Content) -> some View {
+        content
+            .lineLimit(1...3)
+            .dropletGlassTextField(height: 30, leadingInset: 10, trailingInset: 10, usesFlatChrome: true)
+            .modifier(ShelfInputFocus(droplet: droplet, context: context, autofocus: autofocus))
+    }
+}
+
+private struct ShelfInputFocus: ViewModifier {
+    let droplet: OpenchamberDroplet
+    let context: ShelfWidgetContext
+    let autofocus: Bool
+    @FocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focused($focused)
+            .task(id: context.isShelfTransitioning) {
+                guard autofocus, !context.isPreview, !context.isShelfTransitioning else { return }
+                // A visible widget's descriptor refresh can trail the editor by one tick.
+                if droplet.host?.shelf.requestKeyboardFocus() != true {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled, droplet.host?.shelf.requestKeyboardFocus() == true else { return }
+                }
+                focused = true
+            }
+            .simultaneousGesture(TapGesture().onEnded { _ = droplet.host?.shelf.requestKeyboardFocus() })
+    }
+}
+
 private struct QuickPrompt: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let draft: OpenchamberDroplet.PromptDraft
     let context: ShelfWidgetContext
-    @FocusState private var focused: Bool
 
     var body: some View {
         let status = droplet.actions[draft.action]
@@ -567,19 +711,9 @@ private struct QuickPrompt: View {
                     .lineLimit(2, reservesSpace: true)
                     .dropletGlassTextField(height: 48, leadingInset: 16, trailingInset: 16, usesFlatChrome: true)
                     .onSubmit { droplet.submitDraft() }
-                    .focused($focused)
+                    .modifier(ShelfInputFocus(droplet: droplet, context: context, autofocus: true))
                     .disabled(sending)
                     .onExitCommand { if !sending { droplet.cancelDraft() } }
-                    .task(id: context.isShelfTransitioning) {
-                        guard !context.isPreview, !context.isShelfTransitioning else { return }
-                        // A visible widget's descriptor refresh can trail the editor by one tick.
-                        if droplet.host?.shelf.requestKeyboardFocus() != true {
-                            try? await Task.sleep(for: .milliseconds(300))
-                            guard !Task.isCancelled, droplet.host?.shelf.requestKeyboardFocus() == true else { return }
-                        }
-                        focused = true
-                    }
-                    .simultaneousGesture(TapGesture().onEnded { _ = droplet.host?.shelf.requestKeyboardFocus() })
                 Spacer(minLength: 0)
                 HStack(spacing: DroppySpacing.sm) {
                     if status == .failed {
@@ -1210,7 +1344,6 @@ private struct ApprovalView: View {
     }
 }
 
-/// Forms can hold any number of fields, so they are answered in OpenChamber.
 private struct FormView: View {
     @ObservedObject var droplet: OpenchamberDroplet
     let form: PendingForm
@@ -1227,7 +1360,7 @@ private struct FormView: View {
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                     .lineLimit(2)
             }
-            let status = droplet.actions[.form(form.id)]
+            let status = droplet.actions[.form(form.requestID)]
             let meta = [droplet.serverLabel(forSession: form.sessionID), session?.title ?? "A session asks", session?.project]
                 .compactMap { $0 }.joined(separator: " · ")
             HStack(spacing: DroppySpacing.xsm) {
@@ -1246,12 +1379,8 @@ private struct FormView: View {
                     .buttonStyle(DroppyWashPillButtonStyle(height: context.washControlSize, tone: .neutral,
                                                           usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
             } else {
-                WidgetAnswers(actions: OpenchamberDroplet.answers(
-                    to: form,
-                    pick: { droplet.answer(form, with: $0) },
-                    openChamber: { droplet.openSession(form.sessionID) }
-                ), context: context)
-                .disabled(status == .sending)
+                WidgetAnswers(actions: droplet.answerActions(for: form), context: context)
+                    .disabled(status == .sending)
             }
         }
     }
@@ -2290,7 +2419,7 @@ struct SessionFocus: View {
             Button("Reply in OpenChamber") { droplet.openSession(id) }
                 .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
         } else {
-            Button("Reply") { droplet.compose(to: id) }
+            Button(droplet.state.question(for: id) == nil ? "Reply" : "Answer…") { droplet.compose(to: id) }
                 .buttonStyle(DroppyAccentButtonStyle(color: .orange, size: .small))
                 .disabled(droplet.state.sessions[id] == nil || droplet.actions[.message(id)] == .sending)
         }
@@ -2722,6 +2851,15 @@ struct NoticeCard: View {
                     if !done { summary }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if done, case let .message(id) = action, !droplet.presenting {
+                    Button { droplet.compose(to: id) } label: {
+                        Image(systemName: "arrowshape.turn.up.left").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(DroppyCircleButtonStyle(size: 24))
+                    .disabled(feedback == .sending || droplet.draft != nil)
+                    .help("Reply from the shelf")
+                    .accessibilityLabel("Reply from the shelf")
+                }
                 if let onUndo {
                     Button(action: onUndo) {
                         Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
@@ -3133,7 +3271,7 @@ struct OpenchamberSettings: View {
                     )
                     DropletToggleRow(
                         title: "A session asks a question",
-                        subtitle: "A pick from a short list is answered on the card, anything else in OpenChamber.",
+                        subtitle: "Pick an option on the card or answer on the shelf.",
                         isOn: preference("questionCards", value: droplet.showsQuestionCards)
                     )
                     DropletToggleRow(

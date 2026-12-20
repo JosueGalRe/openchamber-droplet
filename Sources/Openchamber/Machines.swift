@@ -235,7 +235,25 @@ struct SessionPlaces {
                 || state.permissions.contains { $0.sessionID == id }
                 || state.forms.contains { $0.sessionID == id }
                 || state.pages.contains { $0.sessionID == id }
+                || state.laterPages.contains { $0.sessionID == id }
         }?.id
+    }
+
+    /// The hub lists a machine's sessions, but only the machine holds its waiting pages.
+    func destination(for form: PendingForm) -> (serverID: String, directory: String?)? {
+        let folder = directory(of: form.sessionID, given: form.directory)
+        guard form.isPage else {
+            return speaker(of: form.sessionID).map { ($0, folder) }
+        }
+        for server in servers {
+            guard let state = states[server.id],
+                  (state.pages + state.laterPages).matching(form) != nil else { continue }
+            if viaHub(server.id), let folder, let machine = MachinePath.split(folder) {
+                return (server.id, server.nodeID == machine.nodeID ? machine.path : nil)
+            }
+            return (server.id, folder)
+        }
+        return nil
     }
 
     /// The server the session runs on, for its label, its catalog and its

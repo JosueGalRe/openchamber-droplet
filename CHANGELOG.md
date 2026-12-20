@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Answered multi-part forms, OpenChamber pages, chat cards, workflow and lead questions on the shelf. Added a reply arrow to Done cards.
 - Collected pending permissions, questions and workflows across machines. Put failures and stalled sessions first and stopped counting waiting sessions as running.
 - Moved long-lived permission choices behind the options button. Kept temporary approval visible until the server confirmed restoration and retried after disconnects.
 - Added Recent, one pinned session, a hover preview and a consistent click to expand. Kept ↗ for opening Desktop.
