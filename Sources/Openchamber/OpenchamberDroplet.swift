@@ -2298,9 +2298,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             let session = state.sessions[form.sessionID]
             let meta = ([form.moreQuestions > 0 ? "+\(form.moreQuestions) more" : nil, session?.project, serverLabel(forSession: form.sessionID)])
                 .compactMap { $0 }.joined(separator: " · ")
+            let buttons = QuestionButtons(answerActions(for: form), presenting: presenting)
             _ = host.hud.present(DropletHUDRequest(
                 id: formHUDID(form.requestID), duration: nil, priority: .high,
-                accessibilityLabel: "\(session?.title ?? "A session") asks a question", isExpanded: true, expandedContentHeight: 104
+                accessibilityLabel: "\(session?.title ?? "A session") asks a question", isExpanded: true, expandedContentHeight: buttons.height
             ) {
                 NoticeStrip(motion: .waiting, symbol: "questionmark.bubble.fill", label: "Question", tint: .orange)
             } expanded: { [weak self] in
@@ -2308,19 +2309,19 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                     droplet: droplet, action: .form(form.requestID),
                     provider: session?.providerID ?? "", symbol: "questionmark", tint: .orange,
                     title: session?.title ?? "A session", status: "Asks", meta: meta, detail: form.title, style: .question,
-                    actions: droplet.answerActions(for: form),
+                    questionButtons: buttons,
                     onOpen: { self?.openSession(form.sessionID) }
                 ) }
             })
         }
     }
 
-    func answerActions(for form: PendingForm) -> [NoticeAction] {
+    func answerActions(for form: PendingForm) -> (options: [NoticeAction], editor: NoticeAction) {
         let edit: @MainActor () -> Void = { [weak self] in self?.editAnswer(form) }
-        guard let choice = form.choice, form.context == nil else {
-            return [NoticeAction(title: form.canAnswer ? "Answer…" : "Answer in OpenChamber", role: .accent, run: edit)]
-        }
+        let editor = NoticeAction(title: form.canAnswer ? "Answer…" : "Answer in OpenChamber", role: .accent, run: edit)
+        guard let choice = form.choice, form.context == nil else { return ([], editor) }
         let shown = choice.options.prefix(3)
+        guard shown.allSatisfy({ !$0.label.isEmpty && !$0.label.contains(where: \.isNewline) }) else { return ([], editor) }
         var actions = shown.map { option in
             NoticeAction(title: option.label, role: option.recommended ? .accent : .quiet) { [weak self] in
                 self?.answer(form, with: QuestionAnswers(picks: [choice.key: [option.value]]))
@@ -2329,7 +2330,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if form.isPage || form.acceptsNote(for: choice) || choice.custom || choice.options.count > shown.count || choice.options.contains(where: { $0.detail != nil }) {
             actions.append(NoticeAction(title: "More…", role: .quiet, run: edit))
         }
-        return actions
+        return (actions, editor)
     }
 
     // MARK: Workflows and failover
@@ -2808,8 +2809,9 @@ extension OpenchamberDroplet: SettingsPaneProviding {
 private extension OpenchamberDroplet {
     /// What the harness shows: no network, This Mac and a machine of its hub,
     /// one of everything. `OPENCHAMBER_SAMPLE` takes words for other states:
-    /// `idle` (nothing runs), `quiet` (nothing asks), `answer` (question editor), `long` (a long machine
-    /// name), `usage` (the Usage page), and how the hub sees the machine:
+    /// `idle` (nothing runs), `quiet` (nothing asks), `question` (answer buttons),
+    /// `answer` (question editor), `long` (long labels), `overflow` (a multiline
+    /// answer), `usage` (the Usage page), and how the hub sees the machine:
     /// `unreachable`, `refused`, `needs_update`, `checking` or `stale`.
     func loadSample() {
         let now = Date()
@@ -2917,16 +2919,19 @@ private extension OpenchamberDroplet {
         ]).map { [pull.key: $0] } ?? [:]
         scheduledSessions = ["w1": "Nightly dependency check"]
         focusedSessionID = "s1"
-        if flags.contains("answer") {
-            let field = FormChoice(key: "target", options: [
-                .init(value: "local", label: "This Mac", recommended: true),
-                .init(value: "remote", label: flags.contains("long") ? "Remote build server, second floor" : "Devbox", recommended: false),
-            ], custom: true, title: "Where should I run the tests?")
+        if flags.contains("answer") || flags.contains("question") {
+            let labels = flags.contains("overflow")
+                ? ["Run tests on this Mac using the current checkout and all local changes", "Run tests on Devbox"]
+                : flags.contains("long") ? ["Run tests on this Mac", "Run tests on Devbox", "Skip this time"] : ["This Mac", "Devbox"]
+            let options = labels.map { FormChoice.Option(value: $0, label: $0, recommended: $0 == labels.first) }
+            let field = FormChoice(key: "target", options: options, custom: true, title: "Where should I run the tests?")
             let form = PendingForm(id: "test", sessionID: "s2", title: field.title, fields: [field])
             serverStates[mac.id]?.activity.apply(.formCreated(form))
-            draft = PromptDraft(title: form.title, serverID: mac.id, directory: "", sessionID: "s2",
-                                action: .form(form.requestID), question: form)
-            answers.toggle(field.options[0], in: field)
+            if flags.contains("answer") {
+                draft = PromptDraft(title: form.title, serverID: mac.id, directory: "", sessionID: "s2",
+                                    action: .form(form.requestID), question: form)
+                answers.toggle(field.options[0], in: field)
+            }
         }
         publish(now: now)
     }

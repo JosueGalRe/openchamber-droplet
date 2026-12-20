@@ -2,6 +2,30 @@ import Foundation
 import Testing
 @testable import Openchamber
 
+@Test @MainActor func questionButtonsKeepWholeChoicesOnTheIsland() {
+    func buttons(_ labels: [String], presenting: Bool = false) -> QuestionButtons {
+        let options = labels.map { FormChoice.Option(value: $0, label: $0, recommended: false) }
+        let field = FormChoice(key: "target", options: options, custom: true)
+        let form = PendingForm(id: "f", sessionID: "s", title: "Run tests?", fields: [field])
+        return QuestionButtons(OpenchamberDroplet().answerActions(for: form), presenting: presenting)
+    }
+
+    let short = buttons(["Yes", "No"])
+    #expect(short.rows.map { $0.map(\.title) } == [["Yes", "No", "More…"]])
+    let labels = ["Run tests on this Mac", "Run tests on Devbox", "Skip this time"]
+    let long = buttons(labels)
+    #expect(long.rows.count > 1)
+    #expect(long.rows.flatMap { $0.map(\.title) } == labels + ["More…"])
+    #expect(long.height > short.height)
+    #expect(buttons(labels, presenting: true).height == short.height)
+
+    for label in [String(repeating: "W", count: 60), "Run tests\nand deploy"] {
+        let overflow = buttons(["Run tests", label])
+        #expect(overflow.rows.isEmpty)
+        #expect(overflow.editor.title == "Answer…")
+    }
+}
+
 @Test func mixedFormKeepsTypesAndRequiresEveryRequiredAnswer() throws {
     let fields: [[String: Any]] = [
         ["key": "tests", "type": "multiselect", "minItems": 2, "maxItems": 2, "custom": true,

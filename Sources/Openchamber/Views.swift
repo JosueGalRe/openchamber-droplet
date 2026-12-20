@@ -1379,8 +1379,14 @@ private struct FormView: View {
                     .buttonStyle(DroppyWashPillButtonStyle(height: context.washControlSize, tone: .neutral,
                                                           usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
             } else {
-                WidgetAnswers(actions: droplet.answerActions(for: form), context: context)
-                    .disabled(status == .sending)
+                let actions = droplet.answerActions(for: form)
+                ViewThatFits(in: .horizontal) {
+                    if !actions.options.isEmpty {
+                        WidgetAnswers(actions: actions.options, context: context).fixedSize()
+                    }
+                    WidgetAnswers(actions: [actions.editor], context: context)
+                }
+                .disabled(status == .sending)
             }
         }
     }
@@ -1580,10 +1586,14 @@ private struct WorkflowApproval: View {
                 .foregroundStyle(status == .failed ? Color.red : AdaptiveColors.notchSurfaceTertiaryText)
                 .lineLimit(2)
             Spacer(minLength: DroppySpacing.sm)
-            WidgetAnswers(actions: [
-                NoticeAction(title: "Approve", role: .accent) { droplet.decide(run, approve: true) },
-                NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
-            ], context: context)
+            ScrollView(.horizontal) {
+                WidgetAnswers(actions: [
+                    NoticeAction(title: "Approve", role: .accent) { droplet.decide(run, approve: true) },
+                    NoticeAction(title: "Decline", role: .quiet) { droplet.decide(run, approve: false) },
+                ], context: context)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .fixedSize(horizontal: false, vertical: true)
             .disabled(status == .sending || status?.succeeded == true)
         }
     }
@@ -2786,15 +2796,18 @@ struct NoticeAction {
 struct NoticeCard: View {
     enum Style { case text, code, question, done }
 
+    static var islandContentWidth: CGFloat {
+        let insets = DroppyShellMetrics.expandedHUDContentInsets(usesNotchStyle: false)
+        return DroppyLiveActivityMetrics.interactiveIslandWidth - insets.leading - insets.trailing
+    }
+
     static func doneHeight(detail: String?, hasReplies: Bool, presenting: Bool) -> CGFloat {
         let headerAndActions: CGFloat = 60 + (hasReplies ? 44 : 0)
         guard let detail else { return headerAndActions }
         if presenting { return headerAndActions + DroppySpacing.md + 16 }
         // The island is the narrowest card. Reserve at most five lines, even for a long report.
-        let insets = DroppyShellMetrics.expandedHUDContentInsets(usesNotchStyle: false)
-        let width = DroppyLiveActivityMetrics.interactiveIslandWidth - insets.leading - insets.trailing
         let bounds = (String(detail.prefix(512)) as NSString).boundingRect(
-            with: CGSize(width: width, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin,
+            with: CGSize(width: islandContentWidth, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin,
             attributes: [.font: NSFont.systemFont(ofSize: 13)]
         )
         return headerAndActions + DroppySpacing.md + min(80, ceil(bounds.height))
@@ -2813,6 +2826,7 @@ struct NoticeCard: View {
     let detail: String?
     let style: Style
     var actions: [NoticeAction] = []
+    var questionButtons: QuestionButtons? = nil
     var permission: PendingPermission? = nil
     /// Set when the turn can be undone: a ↺ beside the ↗.
     var onUndo: (@MainActor () -> Void)? = nil
@@ -2890,24 +2904,29 @@ struct NoticeCard: View {
                     .truncationMode(style == .code ? .middle : .tail)
                     .fixedSize(horizontal: false, vertical: !done)
             }
-            if !actions.isEmpty {
+            if let questionButtons {
+                Group {
+                    if droplet.presenting, let onOpen {
+                        Button("Open in OpenChamber", action: onOpen)
+                            .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                    } else {
+                        questionButtons.disabled(feedback == .sending || feedback?.succeeded == true)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            } else if !actions.isEmpty {
                 Spacer(minLength: 0)
-                if droplet.presenting, style == .question, let onOpen {
-                    Button("Open in OpenChamber", action: onOpen)
-                        .buttonStyle(DroppyQuietButtonStyle(size: .small))
-                } else {
-                    HStack(spacing: DroppySpacing.xsm) {
-                        NoticeActions(actions: actions)
-                        if let permission, droplet.autoRuns[permission.sessionID] == nil {
-                            DropletOptionsButton("More permission options") {
-                                [DropletLiquidMenuItem(title: "Let it run for 15 minutes", systemImage: "timer") {
-                                    droplet.letRun(permission)
-                                }]
-                            }
+                HStack(spacing: DroppySpacing.xsm) {
+                    NoticeActions(actions: actions)
+                    if let permission, droplet.autoRuns[permission.sessionID] == nil {
+                        DropletOptionsButton("More permission options") {
+                            [DropletLiquidMenuItem(title: "Let it run for 15 minutes", systemImage: "timer") {
+                                droplet.letRun(permission)
+                            }]
                         }
                     }
-                    .disabled(feedback == .sending || feedback?.succeeded == true)
                 }
+                .disabled(feedback == .sending || feedback?.succeeded == true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -3058,26 +3077,68 @@ struct HiddenWhilePresenting: View {
     }
 }
 
-/// Keep the shelf's answer row in the wash family, even for long options.
+/// Droppy asks for the HUD height before SwiftUI gets a proposed width.
+struct QuestionButtons: View {
+    let rows: [[NoticeAction]]
+    let editor: NoticeAction
+
+    init(_ actions: (options: [NoticeAction], editor: NoticeAction), presenting: Bool) {
+        editor = actions.editor
+        rows = presenting ? [] : Self.wrap(actions.options)
+    }
+
+    var height: CGFloat { 108 + CGFloat(max(0, rows.count - 1)) * (32 + DroppySpacing.xsm) }
+
+    private static func wrap(_ actions: [NoticeAction]) -> [[NoticeAction]] {
+        let width = NoticeCard.islandContentWidth
+        var remaining: CGFloat = 0
+        var rows: [[NoticeAction]] = []
+        for action in actions {
+            // DroppyKit's small glass pills use 12 pt semibold with 12 pt at each end.
+            let label = (action.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)])
+            let button = ceil(label.width) + 24
+            guard button <= width else { return [] }
+            if button > remaining {
+                guard rows.count < 3 else { return [] }
+                rows.append([])
+                remaining = width
+            }
+            rows[rows.count - 1].append(action)
+            remaining -= button + DroppySpacing.xsm
+        }
+        return rows
+    }
+
+    var body: some View {
+        ViewThatFits {
+            if !rows.isEmpty {
+                VStack(alignment: .leading, spacing: DroppySpacing.xsm) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        NoticeActions(actions: rows[index])
+                    }
+                }
+                .fixedSize()
+            }
+            NoticeActions(actions: [editor])
+        }
+    }
+}
+
 private struct WidgetAnswers: View {
     let actions: [NoticeAction]
     let context: ShelfWidgetContext
 
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: DroppySpacing.xsm) {
-                ForEach(actions.indices, id: \.self) { index in
-                    let action = actions[index]
-                    Button(action.title, action: action.run)
-                        .buttonStyle(DroppyWashPillButtonStyle(height: DroppyWashSize.row,
-                            tone: action.role == .accent ? .accent(.orange) : .neutral,
-                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
-                        .lineLimit(1)
-                }
+        HStack(spacing: DroppySpacing.xsm) {
+            ForEach(actions.indices, id: \.self) { index in
+                let action = actions[index]
+                Button(action.title, action: action.run)
+                    .buttonStyle(DroppyWashPillButtonStyle(height: DroppyWashSize.row,
+                        tone: action.role == .accent ? .accent(.orange) : .neutral,
+                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds))
+                    .lineLimit(1)
             }
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
