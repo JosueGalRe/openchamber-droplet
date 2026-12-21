@@ -1259,7 +1259,7 @@ enum ActivityWire {
 
     static func page(id: Any?, sessionID: Any?, title: Any?, directory: String?, source: PendingForm.Source = .page) -> PendingForm? {
         guard let id = id as? String, let sessionID = sessionID as? String else { return nil }
-        let title = (title as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "OpenChamber request …\(id.suffix(6))"
+        let title = (title as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Waiting for your input"
         return PendingForm(id: id, sessionID: sessionID, title: title, directory: directory, source: source)
     }
 

@@ -133,6 +133,37 @@ send = Button("Run", "primary", "run")
     }
 }
 
+@Test func deferredCardInsideExecuteUsesTheNestedCallID() throws {
+    let pending = try #require(PendingForm.laterPages([["sessionID": "s", "callID": "child", "status": "open"]]).first)
+    #expect(pending.title == "Waiting for your input")
+    let ui = """
+    root = Stack([card])
+    card = Card("Build", [badge, summary, choice])
+    badge = Badge("Ready", "success")
+    summary = Text("Checks passed.")
+    choice = Choice("target", [{label: "Local", description: "This Mac"}, {label: "CI", description: "Remote runner"}], "Where should I run the tests?")
+    """
+    func call(_ id: String, _ tool: String = "openchamber_render", content: String) -> [String: Any] {
+        ["tool": tool, "metadata": ["openchamberCallID": id],
+         "input": ["parameters": ["answerLater": true, "title": "Build ready", "ui": content]]]
+    }
+    let calls = [call("other", content: #"root = Stack([Input("why", "Why?")])"#),
+                 call("secret", "openchamber_secret", content: ui), call("child", content: ui)]
+    let part: [String: Any] = ["type": "tool", "name": "execute", "id": "parent", "state": ["metadata": ["toolCalls": calls]]]
+    let messages: [[String: Any]] = [["type": "assistant", "content": [part]]]
+    for id in ["secret", "parent", "unknown"] {
+        #expect(PendingForm(id: id, sessionID: "s", title: "", source: .later).rendered(in: messages) == nil)
+    }
+    #expect(PendingForm(id: "child", sessionID: "s", title: "", source: .page).rendered(in: messages) == nil)
+    let form = try #require(pending.rendered(in: messages))
+    #expect(form.title == "Where should I run the tests?")
+    #expect(form.context == "Build\nReady\nChecks passed.")
+    #expect(form.choice?.options.map(\.label) == ["Local", "CI"])
+    #expect(form.choice?.options.last?.detail == "Remote runner")
+    let body = QuestionAnswers(picks: ["target": ["CI"]]).pageBody(form)
+    #expect(body["callId"] as? String == "child")
+}
+
 @Test func aLiveRenderRequiresTheRightToolAndSession() throws {
     var state = ActivityState()
     let input: [String: Any] = ["parameters": ["awaitAnswer": true, "ui": ui]]

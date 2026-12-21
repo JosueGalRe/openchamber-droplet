@@ -286,7 +286,7 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     let secret: [String: Any] = ["type": "openchamber:page-waiting",
                                  "properties": ["sessionID": "s2", "directory": "/r", "page": ["id": "call_2", "title": ""]]]
     state.apply(ActivityWire.event(from: secret, now: t0)!)
-    #expect(state.pages.last == PendingForm(id: "call_2", sessionID: "s2", title: "OpenChamber request …call_2", directory: "/r", source: .page))
+    #expect(state.pages.last == PendingForm(id: "call_2", sessionID: "s2", title: "Waiting for your input", directory: "/r", source: .page))
     #expect(ActivityState.merged([state]).phase(at: t0) == .waiting(count: 2))
 
     state.apply(ActivityWire.event(from: ["type": "openchamber:page-settled", "properties": ["sessionID": "s1", "pageID": "call_1"]], now: t0)!)

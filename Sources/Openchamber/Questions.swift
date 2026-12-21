@@ -42,16 +42,34 @@ extension PendingForm {
     /// question can look identical, so never infer a render page from its title.
     func rendered(in messages: [[String: Any]]) -> PendingForm? {
         for message in messages where message["type"] as? String == "assistant" {
-            for part in message["content"] as? [[String: Any]] ?? [] where part["id"] as? String == id {
-                guard part["type"] as? String == "tool", part["name"] as? String == "openchamber_render",
-                      let state = part["state"] as? [String: Any], let input = state["input"] as? [String: Any],
-                      var page = Self.rendered(input, sessionID: sessionID, callID: id), page.source == source else { return nil }
+            for part in message["content"] as? [[String: Any]] ?? [] {
+                guard let input = renderInput(in: part) else { continue }
+                guard var page = Self.rendered(input, sessionID: sessionID, callID: id), page.source == source else { return nil }
                 if page.title.isEmpty { page.title = title }
                 page.directory = directory
                 return page
             }
         }
         return nil
+    }
+
+    private func renderInput(in part: [String: Any]) -> [String: Any]? {
+        guard part["type"] as? String == "tool", let state = part["state"] as? [String: Any] else { return nil }
+        switch part["name"] as? String {
+        case "openchamber_render" where part["id"] as? String == id:
+            return state["input"] as? [String: Any]
+        case "execute":
+            // Code Mode gives each nested page its own ID, distinct from the script's.
+            let metadata = state["metadata"] as? [String: Any]
+            let calls = metadata?["toolCalls"] as? [[String: Any]]
+            let call = calls?.first {
+                $0["tool"] as? String == "openchamber_render"
+                    && ($0["metadata"] as? [String: Any])?["openchamberCallID"] as? String == id
+            }
+            return call?["input"] as? [String: Any]
+        default:
+            return nil
+        }
     }
 
     static func laterPages(_ rows: [[String: Any]]) -> [PendingForm] {
@@ -135,7 +153,7 @@ extension PendingForm {
                   let first = args.first as? String, !first.isEmpty else { return false }
             func string(_ index: Int) -> String? { args.indices.contains(index) ? args[index] as? String : nil }
             switch kind {
-            case "Text", "Callout":
+            case "Text", "Callout", "Badge":
                 notes.append(first)
             case "Input":
                 questions.append(FormChoice(key: first, options: [], custom: true, title: string(1) ?? first,
