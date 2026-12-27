@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## [1.3.0] - 2026-12-27
 
-- Answered multi-part forms, OpenChamber pages, chat cards, workflow and lead questions on the shelf. Added a reply arrow to Done cards.
+- Answered multi-part forms, OpenChamber pages, chat cards, workflow and lead questions on the shelf. Wrapped choices on cards, grouped each question with its session, hid stale deferred requests, recovered questions from nested render calls, and added a reply arrow to Done cards.
 - Collected pending permissions, questions and workflows across machines. Put failures and stalled sessions first and stopped counting waiting sessions as running.
 - Moved long-lived permission choices behind the options button. Kept temporary approval visible until the server confirmed restoration and retried after disconnects.
 - Added Recent, one pinned session, a hover preview and a consistent click to expand. Kept ↗ for opening Desktop.
@@ -20,6 +20,7 @@
 - Read what a server lists and waits on once its stream is open, one read at a time, so nothing said in between is lost and an older read no longer brings back a request already answered.
 - Kept a lead's questions when the session list leaves the lead out, until the server says it is gone.
 - Showed a lead's replies as updates instead of Done, and kept its autonomous wakes quiet unless it failed or asked a question.
+- Showed each machine's state beside its name from the hub's list, and stopped flagging its sessions as stuck while the hub cannot hear it.
 - Named the session of a machine's page even when the hub's list leaves it out.
 
 ## [1.2.0] - 2026-12-11

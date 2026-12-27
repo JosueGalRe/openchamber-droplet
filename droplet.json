@@ -1,7 +1,7 @@
 {
   "id": "openchamber",
   "name": "OpenChamber",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "summary": "Your OpenChamber sessions, approvals and usage in the notch",
   "description": "Manage OpenChamber sessions on this Mac and your remote machines from Droppy's shelf. See what each agent is doing, how long it has been working and how much context it has left. Hover for a preview, click to expand the session or use ↗ to open it in Desktop. Pin one session to keep it in sight. Requests, errors and stalled sessions come first.\n\nChoose any waiting permission, question or workflow. Allow a command once, reject it or open more options for a standing rule or 15 minutes of auto-approval. If the server is offline when time runs out, the shelf shows that restoration is pending and keeps retrying.\n\nType or dictate a reply, queue it behind a running turn or start a session in a recent project. Recent keeps the latest results of up to ten sessions. Read the changes file by file, send a suggested follow-up or undo a turn after confirmation.\n\nUsage shows remaining quota by provider and machine. Scroll sideways for more accounts and hover for reset times. Cards report stalled work, results, pull requests and usage warnings. Focus silences updates for 30 minutes while decisions still reach you. Hide commands, messages, questions, drafts and patches when sharing your screen.\n\nThe droplet uses the servers and credentials already configured in OpenChamber Desktop, directly or through its relay.",
   "category": "Productivity",
