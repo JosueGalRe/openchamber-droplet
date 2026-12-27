@@ -157,6 +157,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let sessionID: String
         let title: String
         let failed: Bool
+        var isUpdate = false
         var headline: String
         var diff: TurnDiff?
     }
@@ -286,7 +287,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         for id in announcedStuck { host?.hud.dismiss(id: stuckHUDID(id)) }
         for id in announcedWorkflows { host?.hud.dismiss(id: workflowHUDID(id)) }
         for id in newsHUDs { host?.hud.dismiss(id: id) }
-        for id in [Self.doneHUDID, Self.failedHUDID, Self.voiceHUDID, Self.awayHUDID, Self.clipboardHUDID, Self.undoHUDID] {
+        for id in [Self.doneHUDID, Self.updateHUDID, Self.failedHUDID, Self.voiceHUDID, Self.awayHUDID, Self.clipboardHUDID, Self.undoHUDID] {
             host?.hud.dismiss(id: id)
         }
         resultHUDs = [:]
@@ -348,8 +349,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     func quickReplies(for id: String, reviewing: Bool = false) -> [String] {
         guard state.question(for: id) == nil else { return [] }
-        let stored = host?.preferences.value(forKey: "quickReplies", default: Self.defaultQuickReplies) ?? Self.defaultQuickReplies
         let activity = state.activity[id]
+        if state.sessions[id]?.isLead == true, activity?.failedAt == nil { return [] }
+        let stored = host?.preferences.value(forKey: "quickReplies", default: Self.defaultQuickReplies) ?? Self.defaultQuickReplies
         return Self.replies(stored, failed: activity?.failedAt != nil, diff: turnDiffs[id],
                             testsFailed: activity?.testsFailed == true, reviewing: reviewing)
     }
@@ -386,7 +388,7 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         quietUntil = until
         host?.preferences.setValue(until, forKey: "quietUntil")
         if let until {
-            for id in newsHUDs.union([Self.doneHUDID, Self.failedHUDID, Self.awayHUDID, Self.clipboardHUDID]) {
+            for id in newsHUDs.union([Self.doneHUDID, Self.updateHUDID, Self.failedHUDID, Self.awayHUDID, Self.clipboardHUDID]) {
                 host?.hud.dismiss(id: id)
             }
             for id in announcedStuck { host?.hud.dismiss(id: stuckHUDID(id)) }
@@ -1468,7 +1470,10 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         if let focusedSessionID { return focusedSessionID }
         if let blocked = state.blockedSessionIDs.first { return blocked }
         let finished = state.activity
-            .filter { state.sessions[$0.key]?.ownerID == nil }
+            .filter { id, activity in
+                let session = state.sessions[id]
+                return session?.ownerID == nil && (session?.isLead != true || activity.fromUser)
+            }
             .compactMap { id, activity in activity.finishedAt.map { (id, $0) } }
             .max { $0.1 < $1.1 }
         if let finished, Date().timeIntervalSince(finished.1) < 30 * 60 { return finished.0 }
@@ -1531,9 +1536,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             guard !Task.isCancelled, state.activity[id]?.promptID == prompt, state.activity[id]?.finishedAt == end else { return }
             turnDiffs[id] = nil
             let target = ResultTarget(id: id, end: end)
-            if resultHUDs[Self.doneHUDID] == target {
-                host?.hud.dismiss(id: Self.doneHUDID)
-                resultHUDs[Self.doneHUDID] = nil
+            for hud in [Self.doneHUDID, Self.updateHUDID] where resultHUDs[hud] == target {
+                host?.hud.dismiss(id: hud)
+                resultHUDs[hud] = nil
             }
             resultHUDs[Self.undoHUDID] = target
             _ = host?.hud.present(DropletHUDRequest(
@@ -1872,12 +1877,13 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// A turn that ended while you were gone, with a headline: the server's
     /// small model writes one when allowed, the message's first sentence until then.
-    private func noteWhileAway(_ id: String, title: String, failed: Bool, text: String?, directory: String) {
-        awayLog.append(AwayEntry(sessionID: id, title: title, failed: failed,
-                                 headline: Formatting.headline(from: text) ?? (failed ? "the turn failed" : "finished"), diff: nil))
+    private func noteWhileAway(_ id: String, title: String, failed: Bool, isUpdate: Bool = false, text: String?, directory: String) {
+        awayLog.append(AwayEntry(sessionID: id, title: title, failed: failed, isUpdate: isUpdate,
+                                 headline: Formatting.headline(from: text) ?? (failed ? "the turn failed" : isUpdate ? "updated" : "finished"), diff: nil))
         guard writesHeadlines, let text, !text.isEmpty, !directory.isEmpty,
               let serverID = serverID(forSession: id), let client = clients[serverID] else { return }
-        let ask = "In eight words at most, say what this coding agent \(failed ? "ran into" : "did"). Answer with those words only.\n\n"
+        let verb = failed ? "ran into" : isUpdate ? "reported" : "did"
+        let ask = "In eight words at most, say what this coding agent \(verb). Answer with those words only.\n\n"
             + String(text.prefix(2_000))
         Task {
             guard let line = try? await client.generate(prompt: ask, directory: directory),
@@ -1900,9 +1906,16 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
         let ended = log.reversed().filter { seen.insert($0.sessionID).inserted }
         guard !ended.isEmpty || !waiting.isEmpty else { return }
         let rows = min(4, ended.count + waiting.count)
+        let updates = ended.filter(\.isUpdate).count
+        let done = ended.count - updates
+        let awaySummary = [
+            done > 0 || updates == 0 ? "\(done) done" : nil,
+            updates > 0 ? (updates == 1 ? "1 update" : "\(updates) updates") : nil,
+            "\(waiting.count) waiting",
+        ].compactMap { $0 }.joined(separator: ", ")
         _ = host.hud.present(DropletHUDRequest(
             id: Self.awayHUDID, duration: 30,
-            accessibilityLabel: "While you were away: \(ended.count) done, \(waiting.count) waiting", isExpanded: true,
+            accessibilityLabel: "While you were away: \(awaySummary)", isExpanded: true,
             expandedContentHeight: CGFloat(30 + rows * 22 + 44)
         ) {
             NoticeStrip(motion: .still, symbol: "moon.fill", label: "While away", tint: AdaptiveColors.notchSurfacePrimaryText)
@@ -2176,8 +2189,27 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     }
 
     private static let doneHUDID = "openchamber.done"
+    private static let updateHUDID = "openchamber.update"
     private static let failedHUDID = "openchamber.failed"
     private func formHUDID(_ formID: String) -> String { "openchamber.form.\(formID)" }
+
+    enum EndAnnouncement: Equatable {
+        case none, failed, done, leadUpdate
+    }
+
+    /// What a finished turn asks the notch to say: a lead owns an ongoing
+    /// direction, so its autonomous wakes stay quiet and its replies to you
+    /// read as updates rather than finished work.
+    nonisolated static func endAnnouncement(for session: SessionInfo?, activity: SessionActivity?, outcome: ExecutionOutcome) -> EndAnnouncement {
+        guard outcome != .interrupted, let session, session.parentID == nil, session.ownerID == nil else { return .none }
+        if outcome == .failed { return .failed }
+        if activity?.replyForm != nil { return .none }
+        if session.isLead {
+            guard activity?.fromUser == true, activity?.askedQuestion != true else { return .none }
+            return .leadUpdate
+        }
+        return .done
+    }
 
     /// OpenChamber in front already shows what the cards would say.
     private var openChamberIsInFront: Bool {
@@ -2191,16 +2223,21 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
     /// works for another reports to it, not to you: only its lines count.
     private func announceEnd(of id: String, outcome: ExecutionOutcome, error: String?, turn: TimeInterval?) {
         guard outcome != .interrupted, let host, let session = state.sessions[id], session.parentID == nil else { return }
+        let activity = state.activity[id]
+        let announcement = Self.endAnnouncement(for: session, activity: activity, outcome: outcome)
         let place = [session.project, serverLabel(forSession: id)].compactMap { $0 }
         let open: @MainActor () -> Void = { [weak self] in self?.openSession(id) }
         // Whether a card may show; what the turn changed is counted either way.
-        let showsCard = quietUntil == nil && !openChamberIsInFront && session.ownerID == nil
-        let last = state.activity[id]?.replyForm?.title ?? state.activity[id]?.lastText
-        if quietUntil == nil, awayWatcher?.awaySince != nil, recapsAway, session.ownerID == nil {
-            noteWhileAway(id, title: session.title, failed: outcome == .failed, text: outcome == .failed ? error : last, directory: session.directory)
+        let showsCard = quietUntil == nil && !openChamberIsInFront && announcement != .none
+        let last = activity?.replyForm?.title ?? activity?.lastText
+        let logAway = announcement != .none
+            || (session.ownerID == nil && activity?.replyForm != nil && (!session.isLead || activity?.fromUser == true))
+        if quietUntil == nil, awayWatcher?.awaySince != nil, recapsAway, logAway {
+            noteWhileAway(id, title: session.title, failed: outcome == .failed, isUpdate: session.isLead && outcome == .succeeded,
+                          text: outcome == .failed ? error : last, directory: session.directory)
         }
         if outcome == .failed {
-            guard showsCard, showsFailureCards, let end = state.activity[id]?.failedAt else { return }
+            guard showsCard, showsFailureCards, let end = activity?.failedAt else { return }
             let replies = quickReplies(for: id)
             resultHUDs[Self.failedHUDID] = ResultTarget(id: id, end: end)
             _ = host.hud.present(DropletHUDRequest(
@@ -2220,12 +2257,12 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             return
         }
 
-        let carded = showsCard && showsDoneCards && state.activity[id]?.replyForm == nil
+        let carded = showsCard && showsDoneCards
         let now = Date()
-        if carded { recentTurnEnds = recentTurnEnds.filter { now.timeIntervalSince($0) < 5 } + [now] }
+        if carded, announcement == .done { recentTurnEnds = recentTurnEnds.filter { now.timeIntervalSince($0) < 5 } + [now] }
         let others = recentTurnEnds.count - 1
-        let prompt = state.activity[id]?.promptID
-        let end = state.activity[id]?.finishedAt
+        let prompt = activity?.promptID
+        let end = activity?.finishedAt
         let client = serverID(forSession: id).flatMap { clients[$0] }
         Task { [weak self] in
             // What the turn changed rides on the card when the server says in time;
@@ -2245,9 +2282,14 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
                 if let index = awayLog.lastIndex(where: { $0.sessionID == id }) { awayLog[index].diff = diff }
             }
             guard carded, quietUntil == nil else { return }
-            let replies = quickReplies(for: id)
             let changed: TurnDiff? = diff?.isEmpty == false ? diff : nil
             let undoable = changed != nil && prompt != nil
+            if announcement == .leadUpdate {
+                presentLeadUpdateHUD(id, endingAt: end, session: session, meta: place.reversed().joined(separator: " · "),
+                                     diff: changed, last: last, undoable: undoable, open: open)
+                return
+            }
+            let replies = quickReplies(for: id)
             let height = NoticeCard.doneHeight(detail: last, hasReplies: !replies.isEmpty, presenting: presenting)
             let status = ["Done", turn.map { "in \(Formatting.elapsed($0))" }].compactMap { $0 }.joined(separator: " ")
             let meta = ((others > 0 ? ["+\(others) more"] : []) + place.reversed()).joined(separator: " · ")
@@ -2275,6 +2317,38 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
             provider: session.providerID ?? "", symbol: "checkmark", tint: .green, title: session.title,
             status: status, meta: meta, diff: diff, detail: last, style: .done,
             actions: replyActions(replies, to: id, endingAt: end, closing: Self.doneHUDID), onUndo: undo, onOpen: open
+        )
+    }
+
+    private func presentLeadUpdateHUD(
+        _ id: String, endingAt end: Date, session: SessionInfo, meta: String, diff: TurnDiff?, last: String?,
+        undoable: Bool, open: @escaping @MainActor () -> Void
+    ) {
+        guard let host else { return }
+        let height = NoticeCard.doneHeight(detail: last, hasReplies: false, presenting: presenting)
+        resultHUDs[Self.updateHUDID] = ResultTarget(id: id, end: end)
+        _ = host.hud.present(DropletHUDRequest(
+            id: Self.updateHUDID, duration: 5,
+            accessibilityLabel: "\(session.title) posted an update", isExpanded: true, expandedContentHeight: height
+        ) {
+            NoticeStrip(motion: .still, symbol: "bubble.left.fill", label: "Update", tint: .blue)
+        } expanded: { [weak self] in
+            self?.leadUpdateCard(id, endingAt: end, session: session, meta: meta, diff: diff, last: last,
+                                 undoable: undoable, open: open)
+        })
+    }
+
+    private func leadUpdateCard(
+        _ id: String, endingAt end: Date, session: SessionInfo, meta: String, diff: TurnDiff?, last: String?,
+        undoable: Bool, open: @escaping @MainActor () -> Void
+    ) -> NoticeCard {
+        var undo: (@MainActor () -> Void)?
+        if undoable { undo = { [weak self] in self?.undoTurn(id, endingAt: end) } }
+        return NoticeCard(
+            droplet: self, action: .message(id),
+            provider: session.providerID ?? "", symbol: "ellipsis", tint: .blue, title: session.title,
+            status: "Lead update", meta: meta, diff: diff, detail: last, style: .update,
+            actions: [], onUndo: undo, onOpen: open
         )
     }
 
@@ -2592,7 +2666,9 @@ public final class OpenchamberDroplet: NSObject, ObservableObject, Droplet {
 
     /// The agent of the turn that ended last, which hops on the notch.
     var lastFinishedProvider: String? {
-        state.activity.compactMap { id, activity in activity.finishedAt.map { (id, $0) } }
+        state.activity
+            .filter { state.sessions[$0.key]?.isLead != true }
+            .compactMap { id, activity in activity.finishedAt.map { (id, $0) } }
             .max { $0.1 < $1.1 }
             .flatMap { state.sessions[$0.0]?.providerID }
     }
@@ -2959,5 +3035,17 @@ private extension OpenchamberDroplet {
             }
         }
         publish(now: now)
+        if flags.contains("lead-update") {
+            let lead = SessionInfo(id: "s1", title: "Move server to TypeScript", directory: "/Users/me/projects/openchamber",
+                                   parentID: nil, providerID: "claude-code", links: SessionLinks(isLead: true))
+            let end = now.addingTimeInterval(-12)
+            serverStates[mac.id]?.activity.apply(.sessionsListed([lead]))
+            serverStates[mac.id]?.activity.apply(.promptDelivered(sessionID: "s1", messageID: "m1", text: "Where do we stand?"))
+            serverStates[mac.id]?.activity.apply(.executionEnded(sessionID: "s1", outcome: .succeeded, at: end))
+            publish(now: now)
+            presentLeadUpdateHUD("s1", endingAt: end, session: lead, meta: "openchamber · This Mac", diff: nil,
+                                 last: "Two of three strands are merged. The notification runtime is running tests in its worktree now.",
+                                 undoable: false, open: { [weak self] in self?.openSession("s1") })
+        }
     }
 }

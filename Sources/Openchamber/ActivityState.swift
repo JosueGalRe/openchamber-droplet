@@ -30,6 +30,10 @@ struct SessionInfo: Equatable, Sendable {
     /// The session this one works for: a subagent's, or the one that handed it work.
     var ownerID: String? { parentID ?? links.ownerID }
 
+    /// A lead owns a direction of work across turns; subagents copy its
+    /// metadata, so a session with a parent is never one.
+    var isLead: Bool { parentID == nil && links.isLead }
+
     /// How OpenChamber's sidebar names a project: its folder, the project's
     /// for an OpenCode worktree, and `Chat` for one of its chats, whose folder is only an id.
     var project: String { isChat ? "Chat" : projectName ?? folder }
@@ -51,6 +55,8 @@ struct SessionLinks: Equatable, Sendable {
     /// or the session or run a workflow's agent works for. Unlike a subagent,
     /// it runs whether or not its owner does.
     var ownerID: String? = nil
+    /// Marked as a lead in OpenChamber's metadata.
+    var isLead = false
     /// What a lead asks you, all its open questions as one.
     var question: PendingForm? = nil
 }
@@ -79,6 +85,7 @@ struct RecoveredTurn: Equatable, Sendable {
     var calls: [ToolCall] = []
     var lastText: String?
     var replyForm: PendingForm?
+    var fromUser = false
 }
 
 struct Retry: Equatable, Sendable {
@@ -113,6 +120,14 @@ struct SessionActivity: Equatable, Sendable {
     var prompt: String?
     /// Messages queued for the session and not delivered yet, by id.
     var queuedPrompts: [String: String] = [:]
+    /// User-authored synthetic inbox items waiting for delivery, by id.
+    var queuedUserInputs: Set<String> = []
+    /// Whether the user started or steered this turn, rather than a child report or wait.
+    var fromUser = false
+    /// Set when a user input arrived before the turn's start event.
+    var pendingUserTurn = false
+    /// Whether a lead added or revised a digest question during this turn.
+    var askedQuestion = false
     /// The agent's thinking since its latest call or words began, as far as
     /// it got; nil when it has not thought since.
     var reasoning: String?
@@ -148,6 +163,8 @@ struct SessionActivity: Equatable, Sendable {
         replyForm = nil
         promptID = nil
         prompt = nil
+        fromUser = false
+        askedQuestion = false
         calls = []
         steps = 0
     }
@@ -390,6 +407,7 @@ enum ActivityEvent: Equatable, Sendable {
     case toolFinished(sessionID: String, callID: String, succeeded: Bool)
     case textEnded(sessionID: String, text: String, messageID: String? = nil)
     case replySettled(sessionID: String, replyID: String)
+    case syntheticReceived(sessionID: String, replyID: String?, fromUser: Bool)
     /// A new block of text begins; the deltas that follow are its words.
     case textStarted(sessionID: String)
     case textStreamed(sessionID: String, delta: String)
@@ -398,6 +416,8 @@ enum ActivityEvent: Equatable, Sendable {
     case compaction(sessionID: String, running: Bool)
     /// The user sent the session a message; it waits until the session takes it.
     case promptQueued(sessionID: String, messageID: String, text: String)
+    /// A user-authored synthetic message (e.g. a lead digest answer) waiting in the inbox.
+    case userInputQueued(sessionID: String, messageID: String)
     /// The user's message reached the session: the turn it starts is measured
     /// from it. `text` is set when it was looked up rather than heard queued.
     case promptDelivered(sessionID: String, messageID: String, text: String? = nil)
@@ -477,8 +497,8 @@ extension ActivityEvent {
         switch self {
         case let .executionStarted(id, _), let .executionEnded(id, _, _, _), let .retryScheduled(id, _, _, _),
              let .toolStarted(id, _, _), let .toolCalled(id, _, _, _, _, _), let .toolFinished(id, _, _),
-             let .textEnded(id, _, _), let .replySettled(id, _), let .textStarted(id), let .textStreamed(id, _), let .stepEnded(id, _),
-             let .compaction(id, _), let .promptQueued(id, _, _), let .promptDelivered(id, _, _), let .permissionSettled(id, _),
+             let .textEnded(id, _, _), let .replySettled(id, _), let .syntheticReceived(id, _, _), let .textStarted(id), let .textStreamed(id, _), let .stepEnded(id, _),
+             let .compaction(id, _), let .promptQueued(id, _, _), let .userInputQueued(id, _), let .promptDelivered(id, _, _), let .permissionSettled(id, _),
              let .reasoningStarted(id), let .reasoningStreamed(id, _), let .reasoningEnded(id, _),
              let .formSettled(id, _), let .pageSettled(id, _), let .statusChanged(id, _, _), let .sessionDeleted(id), let .heard(id),
              let .permissionHeld(id, _, _):
@@ -574,7 +594,7 @@ struct ActivityState: Equatable, Sendable {
     /// What each lead asks. A subagent copies its lead's metadata, so a
     /// session with a parent is never one.
     var leadQuestions: [PendingForm] {
-        sessions.values.filter { $0.parentID == nil && !$0.isArchived }.compactMap(\.links.question).sorted { $0.id < $1.id }
+        sessions.values.filter { $0.isLead && !$0.isArchived }.compactMap(\.links.question).sorted { $0.id < $1.id }
     }
 
     /// A chat card can be answered once the turn finishes. A child reports to its owner.
@@ -625,11 +645,13 @@ struct ActivityState: Equatable, Sendable {
     }
 
     /// Only turns this droplet actually heard finish. Keep their words in memory.
+    /// A lead's autonomous wakes stay out of Recent unless they failed.
     var recentSessionIDs: [String] {
         let waiting = Set(waitingSessionIDs)
         return activity.compactMap { id, turn -> (String, Date)? in
             guard !turn.isBusy, let end = turn.endedAt, !waiting.contains(id),
                   let session = sessions[id], !session.isArchived, session.ownerID == nil else { return nil }
+            if session.isLead, turn.failedAt == nil, !turn.fromUser { return nil }
             return (id, end)
         }.sorted { ($0.1, $0.0) > ($1.1, $1.0) }.prefix(10).map(\.0)
     }
@@ -730,7 +752,7 @@ struct ActivityState: Equatable, Sendable {
             return .working(sessions: busy.count, since: since)
         }
 
-        if let finished = activity.values.compactMap(\.finishedAt).max(),
+        if let finished = activity.compactMap({ id, turn in sessions[id]?.isLead == true ? nil : turn.finishedAt }).max(),
            now.timeIntervalSince(finished) < Self.finishingWindow {
             return .finishing(from: finished, until: finished.addingTimeInterval(Self.finishingWindow))
         }
@@ -744,6 +766,9 @@ struct ActivityState: Equatable, Sendable {
             for (id, value) in activity where complete && value.isBusy && busy[id] == nil {
                 activity[id]?.busySince = nil
                 activity[id]?.retry = nil
+                activity[id]?.fromUser = false
+                activity[id]?.pendingUserTurn = false
+                activity[id]?.askedQuestion = false
             }
             self.permissions = self.permissions.reread(permissions, complete: complete)
             self.forms = self.forms.reread(forms, complete: complete)
@@ -776,9 +801,17 @@ struct ActivityState: Equatable, Sendable {
 
         case let .executionStarted(id, at):
             var session = activity[id, default: SessionActivity()]
+            let wasBusy = session.isBusy
             session.clearResult()
             session.busySince = session.busySince ?? at
             session.retry = nil
+            if !wasBusy {
+                session.fromUser = session.pendingUserTurn
+                session.askedQuestion = false
+            } else if session.pendingUserTurn {
+                session.fromUser = true
+            }
+            session.pendingUserTurn = false
             // A new turn: last turn's words no longer describe what it is doing.
             session.lastText = nil
             session.replyForm = nil
@@ -790,6 +823,13 @@ struct ActivityState: Equatable, Sendable {
 
         case let .executionEnded(id, outcome, at, error):
             var session = activity[id, default: SessionActivity()]
+            if session.pendingUserTurn {
+                session.fromUser = true
+                session.pendingUserTurn = false
+            } else if !session.isBusy, session.endedAt != nil {
+                session.fromUser = false
+                session.askedQuestion = false
+            }
             session.busySince = nil
             session.retry = nil
             session.liveText = nil
@@ -801,6 +841,10 @@ struct ActivityState: Equatable, Sendable {
             session.finishedAt = outcome == .succeeded ? at : nil
             session.failedAt = outcome == .failed ? at : nil
             session.failureMessage = outcome == .failed ? error ?? "The turn failed." : nil
+            if outcome == .interrupted {
+                session.fromUser = false
+                session.askedQuestion = false
+            }
             activity[id] = session
 
         case let .retryScheduled(id, attempt, at, scheduled):
@@ -827,6 +871,7 @@ struct ActivityState: Equatable, Sendable {
             activity[id]?.calls[index].mark = succeeded ? .succeeded : .failed
 
         case let .sessionChanged(change):
+            let previousQuestions = Self.leadQuestionKeys(of: sessions[change.sessionID]?.links.question)
             var info = sessions[change.sessionID]
                 ?? SessionInfo(id: change.sessionID, title: "Untitled session", directory: change.directory ?? "", parentID: change.parentID)
             if let title = change.title, !title.isEmpty { info.title = title }
@@ -844,7 +889,15 @@ struct ActivityState: Equatable, Sendable {
             info.projectName = projectName(of: info.directory)
             // Only a session we know, or one being created, gets a record:
             // a rename of a session we never listed waits for the lookup.
-            if sessions[change.sessionID] != nil || change.directory != nil { sessions[change.sessionID] = info }
+            if sessions[change.sessionID] != nil || change.directory != nil {
+                sessions[change.sessionID] = info
+                if info.isLead, activity[change.sessionID]?.isBusy == true || activity[change.sessionID]?.pendingUserTurn == true {
+                    let currentQuestions = Self.leadQuestionKeys(of: info.links.question)
+                    if !currentQuestions.subtracting(previousQuestions).isEmpty {
+                        activity[change.sessionID]?.askedQuestion = true
+                    }
+                }
+            }
 
         case let .textEnded(id, text, messageID):
             activity[id, default: SessionActivity()].lastText = text
@@ -853,6 +906,19 @@ struct ActivityState: Equatable, Sendable {
 
         case let .replySettled(id, replyID):
             if activity[id]?.replyForm?.id == replyID { activity[id]?.replyForm = nil }
+
+        case let .syntheticReceived(id, replyID, fromUser):
+            if let replyID, activity[id]?.replyForm?.id == replyID { activity[id]?.replyForm = nil }
+            if fromUser {
+                var session = activity[id, default: SessionActivity()]
+                session.clearResult()
+                if session.isBusy {
+                    session.fromUser = true
+                } else {
+                    session.pendingUserTurn = true
+                }
+                activity[id] = session
+            }
 
         case let .textStarted(id):
             activity[id, default: SessionActivity()].liveText = ""
@@ -872,14 +938,27 @@ struct ActivityState: Equatable, Sendable {
         case let .promptQueued(id, messageID, text):
             activity[id, default: SessionActivity()].queuedPrompts[messageID] = text
 
+        case let .userInputQueued(id, messageID):
+            activity[id, default: SessionActivity()].queuedUserInputs.insert(messageID)
+
         case let .promptDelivered(id, messageID, text):
             var session = activity[id, default: SessionActivity()]
             // Delivery has no type. Only a user enqueue or recovered prompt can anchor a diff or undo.
             let queued = session.queuedPrompts.removeValue(forKey: messageID)
-            guard let prompt = text ?? queued else { return }
-            if session.promptID != messageID { session.clearResult() }
-            session.promptID = messageID
-            session.prompt = prompt
+            let userSynthetic = session.queuedUserInputs.remove(messageID) != nil
+            guard text != nil || queued != nil || userSynthetic else { return }
+            if let prompt = text ?? queued {
+                if session.promptID != messageID { session.clearResult() }
+                session.promptID = messageID
+                session.prompt = prompt
+            } else {
+                session.clearResult()
+            }
+            if session.isBusy {
+                session.fromUser = true
+            } else {
+                session.pendingUserTurn = true
+            }
             activity[id] = session
 
         case let .reasoningStarted(id):
@@ -965,9 +1044,24 @@ struct ActivityState: Equatable, Sendable {
     /// A turn running since `since`: an earlier start corrects one taken from
     /// when the droplet first saw it, and a later one never moves it on.
     private mutating func markBusy(_ id: String, since: Date) {
-        activity[id]?.clearResult()
-        let current = activity[id]?.busySince ?? since
-        activity[id, default: SessionActivity()].busySince = min(current, since)
+        var session = activity[id, default: SessionActivity()]
+        let wasBusy = session.isBusy
+        session.clearResult()
+        if !wasBusy {
+            session.fromUser = session.pendingUserTurn
+            session.askedQuestion = false
+        } else if session.pendingUserTurn {
+            session.fromUser = true
+        }
+        session.pendingUserTurn = false
+        let current = session.busySince ?? since
+        session.busySince = min(current, since)
+        activity[id] = session
+    }
+
+    private static func leadQuestionKeys(of form: PendingForm?) -> Set<String> {
+        guard let form else { return [] }
+        return Set(form.fields.map { "\($0.key)@\($0.leadRevision ?? 0)" })
     }
 
     /// A project catalog, which names OpenCode's worktrees: the server's, and
@@ -1002,6 +1096,7 @@ struct ActivityState: Equatable, Sendable {
             session.promptID = turn.promptID
             session.prompt = prompt
         }
+        if turn.fromUser { session.fromUser = true }
         activity[id] = session
     }
 
@@ -1146,13 +1241,23 @@ enum ActivityWire {
         case "session.compaction.started", "session.compaction.ended", "session.compaction.failed":
             return sessionID.map { .compaction(sessionID: $0, running: type == "session.compaction.started") }
         case "session.synthetic":
-            guard let sessionID, let reply = replyID(in: data) else { return sessionID.map(ActivityEvent.heard) }
-            return .replySettled(sessionID: sessionID, replyID: reply)
+            guard let sessionID else { return nil }
+            let reply = replyID(in: data)
+            let fromUser = isUserSynthetic(data["metadata"])
+            if reply != nil || fromUser { return .syntheticReceived(sessionID: sessionID, replyID: reply, fromUser: fromUser) }
+            return .heard(sessionID: sessionID)
         case "session.inbox.enqueued":
-            guard let sessionID, let messageID = data["inboxID"] as? String, let item = data["item"] as? [String: Any],
-                  item["type"] as? String == "user", let text = (item["payload"] as? [String: Any])?["text"] as? String
-            else { return sessionID.map(ActivityEvent.heard) }
-            return .promptQueued(sessionID: sessionID, messageID: messageID, text: text)
+            guard let sessionID, let messageID = data["inboxID"] as? String, let item = data["item"] as? [String: Any] else {
+                return sessionID.map(ActivityEvent.heard)
+            }
+            let payload = item["payload"] as? [String: Any]
+            if item["type"] as? String == "user" {
+                return .promptQueued(sessionID: sessionID, messageID: messageID, text: payload?["text"] as? String ?? "")
+            }
+            if item["type"] as? String == "synthetic", isUserSynthetic(payload?["metadata"]) {
+                return .userInputQueued(sessionID: sessionID, messageID: messageID)
+            }
+            return .heard(sessionID: sessionID)
         case "session.inbox.delivered":
             guard let sessionID, let messageID = data["inboxID"] as? String else { return nil }
             return .promptDelivered(sessionID: sessionID, messageID: messageID)
@@ -1307,12 +1412,26 @@ enum ActivityWire {
         }
         return SessionLinks(
             ownerID: isOwned ? openchamber?["parentID"] as? String : nil,
+            isLead: lead != nil,
             // Named after its questions, so another one is a new card.
             question: fields.first.map {
                 PendingForm(id: "\(sessionID):\(keys.joined(separator: ","))", sessionID: sessionID, title: $0.title,
                             moreQuestions: fields.count - 1, source: .lead, fields: fields)
             }
         )
+    }
+
+    /// Synthetic inputs that come from the user rather than a child report,
+    /// wait or workflow, matching OpenChamber's own `USER_SYNTHETIC_*` list.
+    static func isUserSynthetic(_ metadata: Any?) -> Bool {
+        guard let metadata = metadata as? [String: Any] else { return false }
+        if metadata["openchamberLeadAnswer"] != nil
+            || metadata["openchamberUiBlockAnswer"] != nil
+            || metadata["openchamberContext"] != nil {
+            return true
+        }
+        guard let source = metadata["source"] as? String else { return false }
+        return ["openchamber-page-answer", "openchamber-lead-handover"].contains(source)
     }
 
     private static func replyID(in message: [String: Any]) -> String? {
@@ -1334,9 +1453,11 @@ enum ActivityWire {
             case "user":
                 turn.promptID = message["id"] as? String
                 turn.prompt = message["text"] as? String
+                turn.fromUser = true
                 break walk
             case "synthetic":
                 if let id = replyID(in: message) { answered.insert(id) }
+                if isUserSynthetic(message["metadata"]) { turn.fromUser = true }
                 continue
             case "assistant":
                 began = true

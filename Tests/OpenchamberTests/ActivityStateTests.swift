@@ -800,6 +800,197 @@ private func wire(_ type: String, at date: Date = t0, directory: String = "/User
     #expect(header.title == "Pick one")
 }
 
+@Test func leadTurnsStayQuietOnAutonomousWakesAndShowAsUpdatesWhenPrompted() {
+    let leadMeta: [String: Any] = ["openchamber": ["lead": ["at": ms(t0)]]]
+    var state = state(after: [
+        wire("session.created", ["sessionID": "lead", "title": "Migration lead", "location": ["directory": "/r/app"], "metadata": leadMeta]),
+        wire("session.created", ["sessionID": "sub", "title": "Explore", "parentID": "lead", "location": ["directory": "/r/app"], "metadata": leadMeta]),
+    ])
+    #expect(state.sessions["lead"]?.isLead == true)
+    // A subagent copies its lead's metadata, so a session with a parent is never a lead.
+    #expect(state.sessions["sub"]?.isLead == false)
+
+    // A rename keeps the lead mark; clearing lead metadata removes it.
+    state.apply(ActivityWire.event(from: wire("session.renamed", ["sessionID": "lead", "title": "TypeScript migration"]), now: t0)!)
+    #expect(state.sessions["lead"]?.isLead == true)
+
+    // 1. Autonomous wake (child report): silent, no finishing flash, out of Recent.
+    let autoEnd = t0.addingTimeInterval(20)
+    for payload in [
+        wire("session.synthetic", ["sessionID": "lead", "text": "<openchamber-session>done</openchamber-session>", "metadata": ["source": "openchamber-session"]]),
+        wire("session.execution.started", at: t0.addingTimeInterval(5), ["sessionID": "lead"]),
+        wire("session.text.ended", at: t0.addingTimeInterval(15), ["sessionID": "lead", "text": "Strand 1 merged."]),
+        wire("session.execution.succeeded", at: autoEnd, ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(state.activity["lead"]?.fromUser == false)
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .none)
+    #expect(state.phase(at: autoEnd.addingTimeInterval(0.5)) == .idle)
+    #expect(state.recentSessionIDs.isEmpty)
+
+    // 2. User prompt: shows as a lead update, still never flashes green "Done", appears in Recent.
+    let userEnd = t0.addingTimeInterval(50)
+    for payload in [
+        wire("session.inbox.enqueued", at: t0.addingTimeInterval(30), ["sessionID": "lead", "inboxID": "u1", "item": ["type": "user", "payload": ["text": "Where do we stand?"]]]),
+        wire("session.inbox.delivered", at: t0.addingTimeInterval(31), ["sessionID": "lead", "inboxID": "u1"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(32), ["sessionID": "lead"]),
+        wire("session.text.ended", at: t0.addingTimeInterval(45), ["sessionID": "lead", "text": "Two of three strands are merged."]),
+        wire("session.execution.succeeded", at: userEnd, ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(state.activity["lead"]?.fromUser == true)
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .leadUpdate)
+    #expect(state.phase(at: userEnd.addingTimeInterval(0.5)) == .idle)
+    #expect(state.recentSessionIDs == ["lead"])
+
+    // 3. A subsequent autonomous wake clears the previous user flag and stays silent again.
+    let autoEnd2 = t0.addingTimeInterval(80)
+    for payload in [
+        wire("session.inbox.enqueued", at: t0.addingTimeInterval(60), ["sessionID": "lead", "inboxID": "w1", "item": ["type": "synthetic", "payload": ["text": "Timer fired", "metadata": ["source": "openchamber-wait"]]]]),
+        wire("session.inbox.delivered", at: t0.addingTimeInterval(61), ["sessionID": "lead", "inboxID": "w1"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(62), ["sessionID": "lead"]),
+        wire("session.text.ended", at: t0.addingTimeInterval(75), ["sessionID": "lead", "text": "CI is still running."]),
+        wire("session.execution.succeeded", at: autoEnd2, ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(state.activity["lead"]?.fromUser == false)
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .none)
+    #expect(state.recentSessionIDs.isEmpty)
+
+    // 4. An autonomous failure still announces as failed and appears in Recent.
+    let failEnd = t0.addingTimeInterval(100)
+    for payload in [
+        wire("session.execution.started", at: t0.addingTimeInterval(90), ["sessionID": "lead"]),
+        wire("session.execution.failed", at: failEnd, ["sessionID": "lead", "error": ["message": "quota exceeded"]]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .failed) == .failed)
+    #expect(state.recentSessionIDs == ["lead"])
+
+    // 5. Removing the lead mark turns it back into an ordinary session.
+    state.apply(ActivityWire.event(from: wire("session.metadata.updated", ["sessionID": "lead", "metadata": ["openchamber": [String: Any]()]]), now: t0)!)
+    #expect(state.sessions["lead"]?.isLead == false)
+    state.apply(.executionStarted(sessionID: "lead", at: t0.addingTimeInterval(110)))
+    state.apply(.executionEnded(sessionID: "lead", outcome: .succeeded, at: t0.addingTimeInterval(120)))
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .done)
+}
+
+@Test func leadDigestAnswerCountsAsUserTurnAndNewQuestionsSuppressUpdateCard() {
+    func leadMeta(questions: [[String: Any]] = []) -> [String: Any] {
+        ["openchamber": ["lead": ["at": ms(t0), "digest": ["updatedAt": ms(t0), "questions": questions]]]]
+    }
+    var state = state(after: [
+        wire("session.created", ["sessionID": "lead", "title": "Lead", "location": ["directory": "/r/app"], "metadata": leadMeta()]),
+    ])
+
+    // Answering a digest question wakes the lead as a user turn.
+    let end1 = t0.addingTimeInterval(10)
+    for payload in [
+        wire("session.synthetic", ["sessionID": "lead", "metadata": ["openchamberLeadAnswer": ["answers": [["question": "Ship?", "answer": "Yes"]]]]]),
+        wire("session.execution.started", at: t0.addingTimeInterval(1), ["sessionID": "lead"]),
+        wire("session.text.ended", at: t0.addingTimeInterval(8), ["sessionID": "lead", "text": "Shipping now."]),
+        wire("session.execution.succeeded", at: end1, ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .leadUpdate)
+
+    // If the lead opens a new digest question during a user turn, the question card speaks for it.
+    let q1: [[String: Any]] = [["id": "auth", "at": 1, "question": "OAuth or API key?"]]
+    for payload in [
+        wire("session.inbox.enqueued", ["sessionID": "lead", "inboxID": "u2", "item": ["type": "user", "payload": ["text": "Start auth"]]]),
+        wire("session.inbox.delivered", ["sessionID": "lead", "inboxID": "u2"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(20), ["sessionID": "lead"]),
+        ["type": "openchamber:session-metadata", "properties": ["sessionID": "lead", "metadata": leadMeta(questions: q1)]],
+        wire("session.text.ended", at: t0.addingTimeInterval(25), ["sessionID": "lead", "text": "Added a question to the digest."]),
+        wire("session.execution.succeeded", at: t0.addingTimeInterval(26), ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(state.activity["lead"]?.askedQuestion == true)
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .none)
+
+    // A later user turn that leaves the existing question untouched still posts an update card.
+    for payload in [
+        wire("session.inbox.enqueued", ["sessionID": "lead", "inboxID": "u3", "item": ["type": "user", "payload": ["text": "What branch is strand 2 on?"]]]),
+        wire("session.inbox.delivered", ["sessionID": "lead", "inboxID": "u3"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(40), ["sessionID": "lead"]),
+        ["type": "openchamber:session-metadata", "properties": ["sessionID": "lead", "metadata": leadMeta(questions: q1)]],
+        wire("session.text.ended", at: t0.addingTimeInterval(45), ["sessionID": "lead", "text": "It is on fix/auth."]),
+        wire("session.execution.succeeded", at: t0.addingTimeInterval(46), ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(state.activity["lead"]?.askedQuestion == false)
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .leadUpdate)
+
+    // Recovered history distinguishes autonomous wakes from user-authored synthetic answers.
+    let autonomous = ActivityWire.turn(from: [
+        ["type": "assistant", "id": "a2", "content": [["type": "text", "text": "Merged."]]],
+        ["type": "synthetic", "id": "syn", "metadata": ["source": "openchamber-session"]],
+        ["type": "idle", "id": "i1"],
+        ["type": "user", "id": "u0", "text": "Earlier prompt"],
+    ], sessionID: "lead")
+    #expect(!autonomous.fromUser)
+
+    let digestAnswer = ActivityWire.turn(from: [
+        ["type": "assistant", "id": "a3", "content": [["type": "text", "text": "Switched to OAuth."]]],
+        ["type": "synthetic", "id": "ans", "metadata": ["openchamberLeadAnswer": ["answers": []]]],
+        ["type": "idle", "id": "i2"],
+    ], sessionID: "lead")
+    #expect(digestAnswer.fromUser)
+}
+
+@Test func interruptedUserTurnDoesNotLeakIntoNextAutonomousLeadTurn() {
+    let leadMeta: [String: Any] = ["openchamber": ["lead": ["at": ms(t0)]]]
+    let state = state(after: [
+        wire("session.created", ["sessionID": "lead", "title": "Lead", "location": ["directory": "/r/app"], "metadata": leadMeta]),
+        wire("session.inbox.enqueued", ["sessionID": "lead", "inboxID": "u1", "item": ["type": "user", "payload": ["text": "Check status"]]]),
+        wire("session.inbox.delivered", ["sessionID": "lead", "inboxID": "u1"]),
+        wire("session.execution.started", ["sessionID": "lead"]),
+        wire("session.execution.interrupted", at: t0.addingTimeInterval(5), ["sessionID": "lead", "reason": "user"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(10), ["sessionID": "lead"]),
+        wire("session.execution.succeeded", at: t0.addingTimeInterval(20), ["sessionID": "lead"]),
+    ])
+    #expect(state.activity["lead"]?.fromUser == false)
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .none)
+}
+
+@Test func queuedUserInputForLeadAppliesOnlyToItsOwnTurn() {
+    let leadMeta: [String: Any] = ["openchamber": ["lead": ["at": ms(t0)]]]
+    var state = state(after: [
+        wire("session.created", ["sessionID": "lead", "title": "Lead", "location": ["directory": "/r/app"], "metadata": leadMeta]),
+        wire("session.execution.started", ["sessionID": "lead"]),
+        wire("session.inbox.enqueued", ["sessionID": "lead", "inboxID": "ans1", "item": ["type": "synthetic", "payload": ["metadata": ["openchamberLeadAnswer": ["answers": []]]]]]),
+        wire("session.execution.succeeded", at: t0.addingTimeInterval(10), ["sessionID": "lead"]),
+    ])
+    // Queued while the autonomous turn ran: that turn still ends silently.
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .none)
+
+    // Delivered for the next turn: now the lead's reply is an update.
+    for payload in [
+        wire("session.inbox.delivered", at: t0.addingTimeInterval(11), ["sessionID": "lead", "inboxID": "ans1"]),
+        wire("session.execution.started", at: t0.addingTimeInterval(12), ["sessionID": "lead"]),
+        wire("session.execution.succeeded", at: t0.addingTimeInterval(20), ["sessionID": "lead"]),
+    ] {
+        if let event = ActivityWire.event(from: payload, now: t0) { state.apply(event) }
+    }
+    #expect(OpenchamberDroplet.endAnnouncement(for: state.sessions["lead"], activity: state.activity["lead"], outcome: .succeeded) == .leadUpdate)
+}
+
+@Test @MainActor func ordinarySessionsStillAnnounceDoneAndKeepQuickReplies() {
+    let session = SessionInfo(id: "s1", title: "Fix cache", directory: "/r/app")
+    var activity = SessionActivity()
+    activity.finishedAt = t0
+    #expect(OpenchamberDroplet.endAnnouncement(for: session, activity: activity, outcome: .succeeded) == .done)
+    #expect(OpenchamberDroplet.endAnnouncement(for: session, activity: activity, outcome: .failed) == .failed)
+    #expect(OpenchamberDroplet.endAnnouncement(for: session, activity: activity, outcome: .interrupted) == .none)
+}
+
 @Test func aWorkflowWaitsOnYouUntilItRunsAndLeavesWhenItEnds() {
     func run(_ state: String, agents: [String] = []) -> [String: Any] {
         ["type": "openchamber:workflow-run", "properties": ["run": [

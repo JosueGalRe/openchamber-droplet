@@ -1660,15 +1660,16 @@ private struct RecentSessions: View {
 
     private func row(_ session: SessionInfo, turn: SessionActivity, end: Date) -> some View {
         let failed = turn.failedAt != nil
+        let isUpdate = !failed && session.isLead
         let server = droplet.serverLabel(forSession: session.id)
         let summary = droplet.presenting ? nil : Formatting.headline(from: turn.failureMessage ?? turn.lastText)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: DroppySpacing.xsm) {
-                Image(systemName: failed ? "exclamationmark.triangle.fill" : "checkmark")
+                Image(systemName: failed ? "exclamationmark.triangle.fill" : isUpdate ? "bubble.left.fill" : "checkmark")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(failed ? Color.red : .green)
+                    .foregroundStyle(failed ? Color.red : isUpdate ? .blue : .green)
                     .frame(width: 14)
-                    .accessibilityLabel(failed ? "Failed" : "Done")
+                    .accessibilityLabel(failed ? "Failed" : isUpdate ? "Update" : "Done")
                 Text(verbatim: session.title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
@@ -2317,7 +2318,7 @@ struct SessionFocus: View {
                 if let end = activity.endedAt, !activity.isBusy {
                     Text(end, style: .time)
                         .font(.system(size: 12)).monospacedDigit()
-                        .foregroundStyle(activity.failedAt == nil ? Color.green : .red)
+                        .foregroundStyle(activity.failedAt != nil ? Color.red : session?.isLead == true ? .blue : .green)
                 } else {
                     ElapsedText(since: activity.busySince, size: 13)
                 }
@@ -2796,7 +2797,7 @@ struct NoticeAction {
 /// badge, the session, the state in its colour), then what it said or wants,
 /// then the decision, if there is one.
 struct NoticeCard: View {
-    enum Style { case text, code, question, done }
+    enum Style { case text, code, question, done, update }
 
     static var islandContentWidth: CGFloat {
         let insets = DroppyShellMetrics.expandedHUDContentInsets(usesNotchStyle: false)
@@ -2837,7 +2838,7 @@ struct NoticeCard: View {
     let onOpen: (@MainActor () -> Void)?
 
     var body: some View {
-        let done = style == .done
+        let result = style == .done || style == .update
         let feedback = action.flatMap { action in
             if case let .message(id) = action, onUndo != nil, let undo = droplet.actions[.undo(id)] { return undo }
             return droplet.actions[action]
@@ -2845,13 +2846,13 @@ struct NoticeCard: View {
         let summary = (Text(verbatim: feedback?.rawValue ?? status).fontWeight(.semibold).foregroundStyle(feedback == .failed ? .red : tint)
             + diffText
             + Text(verbatim: meta.isEmpty ? "" : " · \(meta)").foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText))
-            .font(.system(size: done ? 12 : 11))
+            .font(.system(size: result ? 12 : 11))
             .monospacedDigit()
             .lineLimit(1)
         VStack(alignment: .leading, spacing: DroppySpacing.sm) {
             HStack(spacing: DroppySpacing.smd) {
                 ZStack(alignment: .bottomTrailing) {
-                    AgentMark(provider: provider, size: done ? 32 : 28)
+                    AgentMark(provider: provider, size: result ? 32 : 28)
                     // A black ring of fill, not a stroke, parts the badge from the icon.
                     ZStack {
                         Circle().fill(Color.black).frame(width: 16, height: 16)
@@ -2862,13 +2863,13 @@ struct NoticeCard: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(verbatim: question.map(droplet.state.questionSource) ?? title)
-                        .font(.system(size: done ? 15 : 13, weight: .semibold))
+                        .font(.system(size: result ? 15 : 13, weight: .semibold))
                         .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                        .lineLimit(done ? 2 : 1)
-                    if !done { summary }
+                        .lineLimit(result ? 2 : 1)
+                    if !result { summary }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if done, case let .message(id) = action, !droplet.presenting {
+                if result, case let .message(id) = action, !droplet.presenting {
                     Button { droplet.compose(to: id) } label: {
                         Image(systemName: "arrowshape.turn.up.left").font(.system(size: 10, weight: .semibold))
                     }
@@ -2881,7 +2882,7 @@ struct NoticeCard: View {
                     Button(action: onUndo) {
                         Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
                     }
-                    .buttonStyle(DroppyCircleButtonStyle(size: done ? 24 : 20))
+                    .buttonStyle(DroppyCircleButtonStyle(size: result ? 24 : 20))
                     .disabled(feedback == .sending)
                     .help("Undo this turn")
                     .accessibilityLabel("Undo this turn")
@@ -2890,22 +2891,22 @@ struct NoticeCard: View {
                     Button(action: onOpen) {
                         Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
                     }
-                    .buttonStyle(DroppyCircleButtonStyle(size: done ? 24 : 20))
+                    .buttonStyle(DroppyCircleButtonStyle(size: result ? 24 : 20))
                     .help("Open in OpenChamber")
                     .accessibilityLabel("Open in OpenChamber")
                 }
             }
-            if done { summary }
+            if result { summary }
             if droplet.presenting, detail != nil {
                 HiddenWhilePresenting()
             } else if let detail {
                 // A command or an error is shown as is: its backticks and asterisks are its own.
                 Text(style == .code ? AttributedString(detail) : Formatting.inlineMarkdown(detail))
-                    .font(style == .code ? .system(size: 11, design: .monospaced) : .system(size: done ? 13 : 12))
+                    .font(style == .code ? .system(size: 11, design: .monospaced) : .system(size: result ? 13 : 12))
                     .foregroundStyle(style == .question ? AdaptiveColors.notchSurfacePrimaryText : AdaptiveColors.notchSurfaceSecondaryText)
-                    .lineLimit(done ? 5 : 2)
+                    .lineLimit(result ? 5 : 2)
                     .truncationMode(style == .code ? .middle : .tail)
-                    .fixedSize(horizontal: false, vertical: !done)
+                    .fixedSize(horizontal: false, vertical: !result)
             }
             if let questionButtons {
                 Group {
@@ -3041,7 +3042,8 @@ struct AwayCard: View {
                             .map { "waits to \(Formatting.permissionVerb($0.action))" } ?? "has a question", diff: nil)
                 }
                 ForEach(ended.prefix(max(0, 4 - waiting.count)), id: \.sessionID) { entry in
-                    row(symbol: entry.failed ? "xmark" : "checkmark", tint: entry.failed ? .red : .green, title: entry.title,
+                    row(symbol: entry.failed ? "xmark" : entry.isUpdate ? "bubble.left.fill" : "checkmark",
+                        tint: entry.failed ? .red : entry.isUpdate ? .blue : .green, title: entry.title,
                         line: droplet.presenting ? nil : entry.headline, diff: entry.diff)
                 }
             }
@@ -3340,7 +3342,7 @@ struct OpenchamberSettings: View {
                     )
                     DropletToggleRow(
                         title: "A turn ends",
-                        subtitle: "The session's last message. Not while OpenChamber is in front.",
+                        subtitle: "The session's last message, or a lead's reply. Not while OpenChamber is in front.",
                         isOn: preference("doneCards", value: droplet.showsDoneCards)
                     )
                     DropletToggleRow(
